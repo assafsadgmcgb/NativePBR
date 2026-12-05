@@ -2,9 +2,16 @@
 
 NativePBR adds physically based lighting to compatible Skyrim SE Environment Map materials. This ENB build targets **Skyrim SE 1.5.97 and SKSE 2.0.20**.
 
-- [Download 0.33 and watch the gameplay demo](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.33)
+- [下载 0.33 的 MO2 安装包](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.33)
+- [中文功能教程](docs/usage.zh-CN.md)
 - [Optional PGLite 2.4.0 compatibility build](https://github.com/assafsadgmcgb/PGPatcher/releases/tag/pglite-2.4.0-nativepbr.1)
 - [Example settings](config/NativePBR.example.ini)
+
+## 实机演示
+
+https://github.com/user-attachments/assets/12f35a6b-825e-4da4-aed1-0bcbc9157e8d
+
+[下载原始画质 MP4](https://github.com/assafsadgmcgb/NativePBR/releases/download/v0.33/NativePBR-demo.mp4)
 
 ## 安装与使用
 
@@ -12,12 +19,18 @@ NativePBR adds physically based lighting to compatible Skyrim SE Environment Map
 2. 用 SKSE 启动游戏。支持的 NIF 形状使用 Environment Map 材质，第 5 号环境遮罩槽可指定 *_mro.dds、*_orm.dds 或 *_rmaos.dds。第 4 号槽可沿用模型的环境立方贴图。
 3. 安装 SKSE Menu Framework 后，打开「NativePBR → 光照与材质」。按「保存设置」将配置写到 MO2 生效的 Data/SKSE/Plugins/NativePBR.ini。
 
-## 功能
+## 功能入口
 
-- 基于金属度、粗糙度和 AO 的直接光与环境光，支持 MRO、ORM、RMAOS 和 *_height_mro.dds 视差。
-- 可选动态反射探针、装备湿润、雨滴、绒毛、微闪、清漆、薄片透射和次表面散射。
-- 根据材质启用的效果自动选择基础或高级着色器，ENB 继续处理场景后期。
-- 支持松散 DDS 与符合条件的 NIF 材质热重载，也可在菜单里按遮罩选择、编辑并保存多个材质覆盖。
+| 功能 | 从哪里开始 |
+| --- | --- |
+| 基础 PBR、静态环境反射 | 穿上兼容的 Environment Map 装备后自动启用。支持 MRO、ORM 和 RMAOS。 |
+| 昼夜及室内调光、微阴影 | 展开对应场景分组或「材质与光源」。 |
+| 动态镜面与漫反射 | 先勾选「动态反射与环境光 → 启用动态环境探针」。想影响表面照度，再调场景分组的「动态探针漫反射」。 |
+| 湿润、流水、雨滴和水膜 | 调高「装备湿润与雨水 → 装备湿润」，在室外雨天观察。 |
+| 绒毛、微闪、清漆、透射与散射 | 进入「多材质覆盖」，按真实遮罩路径选中部位，再展开效果组。 |
+| MRO 视差、模型接入与热重载 | 在模型的环境遮罩槽绑定正确打包的 DDS，可编辑生效的松散 DDS 和受监测的 NIF 材质。 |
+
+[逐项开启步骤、贴图通道表和故障排查](docs/usage.zh-CN.md)
 
 本版在隔离 ENB 档案验证了风宅灯光变化、溪木镇昼夜和雨天，以及游戏菜单中的 A/B 与单材质保存。
 
