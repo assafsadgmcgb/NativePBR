@@ -1,0 +1,587 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include "NifMaterialReload.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <set>
+#include <map>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace NativePbr
+{
+    namespace
+    {
+        constexpr auto watchListPath = L"Data\\SKSE\\Plugins\\NativePBR\\WatchedNifs.txt";
+        constexpr DWORD pollIntervalMs = 400;
+        constexpr DWORD maxNifBytes = 128 * 1024 * 1024;
+        constexpr std::size_t maxPriorMaterials = 8;
+        constexpr std::uint32_t noBlock = 0xFFFFFFFF;
+
+        struct InvalidNif {};
+
+        class Reader
+        {
+        public:
+            explicit Reader(std::span<const char> bytes) : remaining(bytes) {}
+
+            std::span<const char> Take(std::size_t size)
+            {
+                if (size > remaining.size()) throw InvalidNif{};
+                const auto result = remaining.first(size);
+                remaining = remaining.subspan(size);
+                return result;
+            }
+
+            template<class T> T Number()
+            {
+                const auto bytes = Take(sizeof(T));
+                T value;
+                std::memcpy(&value, bytes.data(), bytes.size());
+                return value;
+            }
+
+            void Skip(std::size_t size) { Take(size); }
+            std::size_t Left() const { return remaining.size(); }
+
+            std::string_view String()
+            {
+                const auto bytes = Take(Number<std::uint32_t>());
+                return {bytes.data(), bytes.size()};
+            }
+
+        private:
+            std::span<const char> remaining;
+        };
+
+        struct Block
+        {
+            std::string_view type;
+            std::span<const char> data;
+        };
+
+        struct Shape
+        {
+            std::string name;
+            std::uint32_t blockIndex;
+            NifMaterial current;
+            std::vector<NifMaterial> originals;
+            bool uniqueName = false;
+        };
+
+        std::mutex discoveryLock;
+        std::set<std::wstring> discovered;
+        std::vector<std::wstring> pendingFiles;
+
+        struct FileStamp
+        {
+            std::uint64_t written;
+            std::uint64_t size;
+            std::uint64_t fileIndex;
+            DWORD volume;
+            bool operator==(const FileStamp&) const = default;
+        };
+
+        struct WatchedNif
+        {
+            std::wstring path;
+            std::optional<FileStamp> stamp;
+            std::optional<FileStamp> pending;
+            std::vector<Shape> shapes;
+            HANDLE directorySignal = INVALID_HANDLE_VALUE;
+        };
+
+        struct MaterialOverride
+        {
+            NifMaterial original;
+            NifMaterial current;
+        };
+
+        std::string_view TextureName(std::string_view path);
+        char CompareChar(char c);
+
+        struct TextureHash {
+            using is_transparent = void;
+            std::size_t operator()(std::string_view path) const {
+                std::size_t hash = 14695981039346656037ull;
+                for (char c : TextureName(path)) {
+                    hash ^= static_cast<unsigned char>(CompareChar(c));
+                    hash *= 1099511628211ull;
+                }
+                return hash;
+            }
+        };
+        struct TextureEqual {
+            using is_transparent = void;
+            bool operator()(std::string_view a, std::string_view b) const { return SameTexturePath(a, b); }
+        };
+        using Overrides = std::unordered_multimap<std::string, MaterialOverride, TextureHash, TextureEqual>;
+        std::atomic<std::shared_ptr<const Overrides>> published;
+        std::once_flag initialized;
+        std::atomic_bool hasOverrides;
+
+        std::optional<FileStamp> ReadFileStamp(HANDLE file)
+        {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(file, &info) ||
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                return std::nullopt;
+            }
+            return FileStamp{
+                (std::uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime,
+                (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+                (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+                info.dwVolumeSerialNumber
+            };
+        }
+
+        std::optional<FileStamp> FileInfo(const std::wstring& path)
+        {
+            // Editors can replace the file while preserving its timestamp and size.
+            const auto file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return {};
+            const auto stamp = ReadFileStamp(file);
+            CloseHandle(file);
+            return stamp;
+        }
+
+        std::vector<char> ReadBytes(const std::wstring& path, FileStamp stamp, DWORD limit)
+        {
+            if (!stamp.size || stamp.size > limit) return {};
+            const auto file = CreateFileW(path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return {};
+            std::vector<char> bytes;
+            try {
+                bytes.resize(static_cast<std::size_t>(stamp.size));
+            } catch (...) {
+                CloseHandle(file);
+                throw;
+            }
+            DWORD read = 0;
+            const bool ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+            CloseHandle(file);
+            if (!ok || read != bytes.size() || FileInfo(path) != stamp) return {};
+            return bytes;
+        }
+
+        char CompareChar(char c)
+        {
+            if (c == '/') return '\\';
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c;
+        }
+
+        bool PathEqual(std::string_view first, std::string_view second)
+        {
+            return std::equal(first.begin(), first.end(), second.begin(), second.end(),
+                [](char a, char b) { return CompareChar(a) == CompareChar(b); });
+        }
+
+        std::string_view TextureName(std::string_view path)
+        {
+            if (PathEqual(path.substr(0, 5), "data\\")) path.remove_prefix(5);
+            if (PathEqual(path.substr(0, 9), "textures\\")) path.remove_prefix(9);
+            return path;
+        }
+
+        bool SamePaths(const std::array<std::string_view, 4>& paths, const NifMaterial& material)
+        {
+            for (std::size_t slot = 0; slot < paths.size(); ++slot) {
+                if (!SameTexturePath(paths[slot], material.paths[slot])) return false;
+            }
+            return true;
+        }
+
+        auto Views(const NifMaterial& material)
+        {
+            return std::array<std::string_view, 4>{
+                material.paths[0], material.paths[1], material.paths[2], material.paths[3]
+            };
+        }
+
+        bool SameMaterial(const NifMaterial& first, const NifMaterial& second)
+        {
+            return first.environmentMap == second.environmentMap &&
+                (!first.environmentMap || first.scale == second.scale) && SamePaths(Views(first), second);
+        }
+
+        NifMaterial ReadMaterial(std::span<const Block> blocks, std::uint32_t index)
+        {
+            Reader reader(blocks[index].data);
+            const auto type = reader.Number<std::uint32_t>();
+            reader.Skip(sizeof(std::uint32_t));  // NiObjectNET name string index
+            const auto extras = reader.Number<std::uint32_t>();
+            reader.Skip(std::size_t(extras) * sizeof(std::uint32_t) + sizeof(std::uint32_t));
+            const auto flags = reader.Number<std::uint32_t>();
+            reader.Skip(sizeof(std::uint32_t) + 4 * sizeof(float));  // Shader Flags 2 and UV offset/scale
+            const auto textureSet = reader.Number<std::uint32_t>();
+            NifMaterial material;
+            material.environmentMap = type == 1 && (flags & 0x80) != 0;
+            if (type == 1) {
+                // Skip the common BS 100 fields after the texture set reference.
+                reader.Skip(56);
+                material.scale = reader.Number<float>();
+                if (!std::isfinite(material.scale)) throw InvalidNif{};
+            }
+            if (textureSet == noBlock) return material;
+            if (textureSet >= blocks.size() || blocks[textureSet].type != "BSShaderTextureSet") {
+                throw InvalidNif{};
+            }
+            Reader textures(blocks[textureSet].data);
+            const auto count = textures.Number<std::uint32_t>();
+            if (count > textures.Left() / sizeof(std::uint32_t)) throw InvalidNif{};
+            for (std::uint32_t slot = 0; slot < count; ++slot) {
+                const auto path = textures.String();
+                switch (slot) {
+                case 0:
+                case 1: material.paths[slot] = path; break;
+                case 4:
+                case 5: material.paths[slot - 2] = path; break;
+                }
+            }
+            return material;
+        }
+
+        std::vector<Shape> ReadShapes(std::span<const char> bytes)
+        {
+            constexpr std::string_view header = "Gamebryo File Format, Version 20.2.0.7\n";
+            Reader reader(bytes);
+            const auto text = reader.Take(header.size());
+            if (std::string_view(text.data(), text.size()) != header ||
+                reader.Number<std::uint32_t>() != 0x14020007 || reader.Number<std::uint8_t>() != 1 ||
+                reader.Number<std::uint32_t>() != 12) {
+                throw InvalidNif{};
+            }
+            const auto blockCount = reader.Number<std::uint32_t>();
+            if (reader.Number<std::uint32_t>() != 100 || blockCount > reader.Left() / 6) throw InvalidNif{};
+            // Author, process script, and export script are length-prefixed bytes in this stream.
+            for (int i = 0; i < 3; ++i) reader.Skip(reader.Number<std::uint8_t>());
+            const auto typeCount = reader.Number<std::uint16_t>();
+            std::vector<std::string_view> types(typeCount);
+            for (auto& type : types) type = reader.String();
+            std::vector<Block> blocks(blockCount);
+            for (auto& block : blocks) {
+                const auto typeIndex = reader.Number<std::uint16_t>();
+                if (typeIndex >= types.size()) throw InvalidNif{};
+                block.type = types[typeIndex];
+            }
+            std::vector<std::uint32_t> sizes(blockCount);
+            for (auto& size : sizes) size = reader.Number<std::uint32_t>();
+            const auto stringCount = reader.Number<std::uint32_t>();
+            reader.Skip(sizeof(std::uint32_t));  // Maximum string length
+            if (stringCount > reader.Left() / sizeof(std::uint32_t)) throw InvalidNif{};
+            std::vector<std::string_view> strings(stringCount);
+            for (auto& string : strings) string = reader.String();
+            const auto groupCount = reader.Number<std::uint32_t>();
+            reader.Skip(std::size_t(groupCount) * sizeof(std::uint32_t));
+            for (std::size_t i = 0; i < blocks.size(); ++i) blocks[i].data = reader.Take(sizes[i]);
+            const auto rootCount = reader.Number<std::uint32_t>();
+            reader.Skip(std::size_t(rootCount) * sizeof(std::uint32_t));
+            if (reader.Left()) throw InvalidNif{};
+
+            std::vector<Shape> shapes;
+            for (std::uint32_t index = 0; index < blocks.size(); ++index) {
+                const auto& block = blocks[index];
+                if (block.type != "BSTriShape" && block.type != "BSSubIndexTriShape" &&
+                    block.type != "BSDynamicTriShape") continue;
+                Reader shape(block.data);
+                const auto nameIndex = shape.Number<std::uint32_t>();
+                const auto extras = shape.Number<std::uint32_t>();
+                // NiObjectNET controller, NiAVObject fields, bounding sphere and skin reference.
+                shape.Skip(std::size_t(extras) * sizeof(std::uint32_t) + 84);
+                const auto property = shape.Number<std::uint32_t>();
+                if (property == noBlock) continue;
+                if (property >= blocks.size()) throw InvalidNif{};
+                if (blocks[property].type != "BSLightingShaderProperty") continue;
+                if (nameIndex != noBlock && nameIndex >= strings.size()) throw InvalidNif{};
+                const auto name = nameIndex == noBlock ? std::string_view{} : strings[nameIndex];
+                shapes.push_back({std::string(name), index, ReadMaterial(blocks, property), {}});
+            }
+            for (auto& shape : shapes) {
+                shape.uniqueName = !shape.name.empty() &&
+                    std::count_if(shapes.begin(), shapes.end(), [&](const Shape& other) {
+                        return other.name == shape.name;
+                    }) == 1;
+            }
+            return shapes;
+        }
+
+        bool Refresh(WatchedNif& watched, bool initial)
+        {
+            const auto stamp = FileInfo(watched.path);
+            if (!stamp || stamp == watched.stamp) {
+                watched.pending.reset();
+                return false;
+            }
+            if (!initial && stamp != watched.pending) {
+                watched.pending = stamp;
+                return false;
+            }
+            if (!stamp->size || stamp->size > maxNifBytes) return false;
+            // Only fault in pages containing NIF headers and material blocks.
+            // Large vertex buffers and collision meshes can remain on disk.
+            struct Handles {
+                HANDLE file = INVALID_HANDLE_VALUE;
+                HANDLE mapping = nullptr;
+                const char* bytes = nullptr;
+                ~Handles() {
+                    if (bytes) UnmapViewOfFile(bytes);
+                    if (mapping) CloseHandle(mapping);
+                    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                }
+            } input;
+            input.file = CreateFileW(watched.path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (input.file == INVALID_HANDLE_VALUE) return false;
+            if (ReadFileStamp(input.file) != stamp) return false;
+            input.mapping = CreateFileMappingW(input.file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (!input.mapping) return false;
+            input.bytes = static_cast<const char*>(MapViewOfFile(input.mapping, FILE_MAP_READ, 0, 0, 0));
+            if (!input.bytes) return false;
+            std::span<const char> bytes{input.bytes, static_cast<std::size_t>(stamp->size)};
+            std::vector<Shape> shapes;
+            try {
+                shapes = ReadShapes(bytes);
+            } catch (const InvalidNif&) {
+                return false;
+            }
+            if (FileInfo(watched.path) != stamp) return false;
+            for (auto& shape : shapes) {
+                const auto previous = std::find_if(watched.shapes.begin(), watched.shapes.end(), [&](const Shape& old) {
+                    return old.name == shape.name && ((old.uniqueName && shape.uniqueName) ||
+                        old.blockIndex == shape.blockIndex);
+                });
+                if (previous == watched.shapes.end()) continue;
+                shape.originals = previous->originals;
+                if (previous->current.environmentMap && !SameMaterial(previous->current, shape.current) &&
+                    std::none_of(shape.originals.begin(), shape.originals.end(), [&](const NifMaterial& original) {
+                        return SameMaterial(original, previous->current);
+                    })) {
+                    // Preserve the initially loaded material plus a few interim versions.
+                    if (shape.originals.size() == maxPriorMaterials) shape.originals.erase(shape.originals.begin() + 1);
+                    shape.originals.push_back(previous->current);
+                }
+            }
+            watched.stamp = stamp;
+            watched.pending.reset();
+            watched.shapes = std::move(shapes);
+            return true;
+        }
+
+        struct WatchState
+        {
+            std::vector<WatchedNif> models;
+        };
+
+        void Publish(const WatchState& state)
+        {
+            // Unedited originals only matter if they might alias a changed material.
+            Overrides changed;
+            for (const auto& model : state.models) {
+                for (const auto& shape : model.shapes) {
+                    for (const auto& original : shape.originals)
+                        if (!SameMaterial(original, shape.current))
+                            changed.emplace(original.paths[0], MaterialOverride{original, shape.current});
+                }
+            }
+            if (changed.empty()) {
+                hasOverrides.store(false, std::memory_order_release);
+                published.store(nullptr, std::memory_order_release);
+                return;
+            }
+            auto overrides = std::make_shared<Overrides>(std::move(changed));
+            for (const auto& watched : state.models) {
+                for (const auto& shape : watched.shapes) {
+                    if (shape.current.environmentMap && overrides->contains(shape.current.paths[0]))
+                        overrides->emplace(shape.current.paths[0], MaterialOverride{shape.current, shape.current});
+                }
+            }
+            published.store(std::move(overrides), std::memory_order_release);
+            hasOverrides.store(true, std::memory_order_release);
+        }
+
+        DWORD WINAPI PollNifs(void* state)
+        {
+            std::unique_ptr<WatchState> watches(static_cast<WatchState*>(state));
+            std::map<std::wstring, HANDLE> directories;
+            bool changed = false;
+            for (;;) {
+                Sleep(pollIntervalMs);
+                try {
+                    std::vector<std::wstring> added;
+                    {
+                        std::lock_guard guard(discoveryLock);
+                        added.swap(pendingFiles);
+                    }
+                    for (auto& path : added) {
+                        WatchedNif model{std::move(path), {}, {}, {}};
+                        // Arm directory notifications before reading the first snapshot.
+                        const auto directory = model.path.substr(0, model.path.find_last_of(L"\\/"));
+                        auto [entry, first] = directories.try_emplace(directory, INVALID_HANDLE_VALUE);
+                        if (first) entry->second = FindFirstChangeNotificationW(directory.c_str(), FALSE,
+                            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+                        model.directorySignal = entry->second;
+                        if (Refresh(model, true) && std::any_of(model.shapes.begin(), model.shapes.end(),
+                                [](const Shape& shape) { return shape.current.environmentMap; })) {
+                            changed = changed || published.load(std::memory_order_acquire) != nullptr;
+                            watches->models.push_back(std::move(model));
+                        }
+                    }
+                    std::set<HANDLE> dirty;
+                    for (auto& [directory, signal] : directories) {
+                        if (signal != INVALID_HANDLE_VALUE && WaitForSingleObject(signal, 0) == WAIT_OBJECT_0) {
+                            dirty.insert(signal);
+                            if (!FindNextChangeNotification(signal)) {
+                                for (auto& model : watches->models)
+                                    if (model.directorySignal == signal) model.directorySignal = INVALID_HANDLE_VALUE;
+                                FindCloseChangeNotification(signal);
+                                signal = INVALID_HANDLE_VALUE;
+                            }
+                        }
+                    }
+                    for (auto& model : watches->models)
+                        if (model.pending || model.directorySignal == INVALID_HANDLE_VALUE || dirty.contains(model.directorySignal))
+                            changed = Refresh(model, false) || changed;
+                    if (changed) {
+                        Publish(*watches);
+                        changed = false;
+                    }
+                } catch (const std::bad_alloc&) {
+                    // Continue using the last published material snapshot.
+                }
+            }
+        }
+
+        bool IsMeshPath(std::string_view path)
+        {
+            if (path.size() <= 11 || !PathEqual(path.substr(0, 7), "meshes\\") ||
+                !PathEqual(path.substr(path.size() - 4), ".nif")) return false;
+            while (!path.empty()) {
+                const auto slash = path.find_first_of("/\\");
+                const auto segment = path.substr(0, slash);
+                if (segment.empty() || segment == "." || segment == ".." ||
+                    segment.find_first_of(":*?\"<>|") != std::string_view::npos ||
+                    std::any_of(segment.begin(), segment.end(), [](unsigned char ch) { return ch < 32; })) return false;
+                if (slash == std::string_view::npos) break;
+                path.remove_prefix(slash + 1);
+            }
+            return true;
+        }
+
+        std::vector<WatchedNif> WatchList()
+        {
+            std::vector<WatchedNif> watches;
+            const auto stamp = FileInfo(watchListPath);
+            if (!stamp) return watches;
+            const auto bytes = ReadBytes(watchListPath, *stamp, 64 * 1024);
+            if (bytes.empty()) return watches;
+            std::string_view list(bytes.data(), bytes.size());
+            if (list.starts_with("\xEF\xBB\xBF")) list.remove_prefix(3);
+            while (!list.empty()) {
+                const auto end = list.find('\n');
+                auto path = list.substr(0, end);
+                list.remove_prefix(end == std::string_view::npos ? list.size() : end + 1);
+                const auto first = path.find_first_not_of(" \t\r");
+                if (first == std::string_view::npos) continue;
+                path = path.substr(first, path.find_last_not_of(" \t\r") - first + 1);
+                if (PathEqual(path.substr(0, 5), "data\\")) path.remove_prefix(5);
+                if (!IsMeshPath(path)) continue;
+                const auto chars = static_cast<int>(path.size());
+                const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), chars, nullptr, 0);
+                if (!length) continue;
+                std::wstring filename = L"Data\\";
+                const auto prefix = filename.size();
+                filename.resize(prefix + length);
+                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), chars, filename.data() + prefix, length);
+                std::replace(filename.begin(), filename.end(), L'/', L'\\');
+                if (std::none_of(watches.begin(), watches.end(), [&](const WatchedNif& watch) {
+                    return CompareStringOrdinal(watch.path.c_str(), -1, filename.c_str(), -1, TRUE) == CSTR_EQUAL;
+                })) {
+                    watches.push_back({std::move(filename), {}, {}, {}});
+                }
+            }
+            return watches;
+        }
+    }
+
+    bool HasNifMaterialOverrides() { return hasOverrides.load(std::memory_order_acquire); }
+
+    bool SameTexturePath(std::string_view first, std::string_view second)
+    {
+        return PathEqual(TextureName(first), TextureName(second));
+    }
+
+    void ObserveOpenedNif(void* file) noexcept
+    {
+        try {
+            wchar_t local[1024];
+            const DWORD length = GetFinalPathNameByHandleW(file, local, ARRAYSIZE(local), FILE_NAME_NORMALIZED);
+            if (!length || length >= ARRAYSIZE(local)) return;
+            std::lock_guard guard(discoveryLock);
+            if (discovered.emplace(local, length).second) pendingFiles.emplace_back(local, length);
+        } catch (const std::bad_alloc&) {}
+    }
+
+    void InitializeNifMaterialReload()
+    {
+        try {
+            std::call_once(initialized, [] {
+                auto state = std::make_unique<WatchState>();
+                state->models = WatchList();
+                for (auto& model : state->models) Refresh(model, true);
+
+                // The worker runs until process exit, including for automatically discovered models.
+                HMODULE owner;
+                if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    reinterpret_cast<LPCWSTR>(&PollNifs), &owner)) return;
+                if (const auto thread = CreateThread(nullptr, 0, PollNifs, state.get(), 0, nullptr)) {
+                    state.release();
+                    CloseHandle(thread);
+                }
+            });
+        } catch (const std::bad_alloc&) {
+            // Optional NIF watching cannot prevent the game from loading its regular materials.
+        }
+    }
+
+    const NifMaterial* FindReloadedNifMaterial(
+        const std::array<std::string_view, 4>& livePaths, float liveScale)
+    {
+        thread_local std::shared_ptr<const Overrides> snapshot;
+        snapshot = published.load(std::memory_order_acquire);
+        if (!snapshot || livePaths[0].empty()) return nullptr;
+        const MaterialOverride* match = nullptr;
+        bool exactScale = false;
+        bool ambiguous = false;
+        const auto [begin, end] = snapshot->equal_range(livePaths[0]);
+        for (auto it = begin; it != end; ++it) {
+            const auto& candidate = it->second;
+            if (!SamePaths(livePaths, candidate.original)) continue;
+            const bool exact = std::fabs(candidate.original.scale - liveScale) < 0.0001f;
+            if (exactScale && !exact) continue;
+            if (!match || (exact && !exactScale)) {
+                match = &candidate;
+                exactScale = exact;
+                ambiguous = false;
+            } else if (!SameMaterial(match->current, candidate.current)) {
+                ambiguous = true;
+            }
+        }
+        if (!match || ambiguous || SameMaterial(match->original, match->current)) return nullptr;
+        return &match->current;
+    }
+}

@@ -1,0 +1,282 @@
+param(
+    [Parameter(Mandatory)][string]$ShaderArchive,
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/staging/SKSE/Plugins/NativePBR'),
+    [switch]$Basic
+)
+
+$ErrorActionPreference = 'Stop'
+$project = Split-Path $PSScriptRoot
+$sourceRoot = Join-Path $project 'vendor/aers/Lighting'
+$buildDirectory = Join-Path $project 'build/skyrim'
+$null = New-Item -ItemType Directory -Path $buildDirectory -Force
+
+function Replace-Unique([string]$Source, [string]$Before, [string]$After) {
+    $match = $Source.IndexOf($Before, [StringComparison]::Ordinal)
+    if ($match -lt 0 -or $Source.IndexOf($Before, $match + $Before.Length, [StringComparison]::Ordinal) -ge 0) {
+        throw "Expected one shader patch point: $Before"
+    }
+    $Source.Replace($Before, $After)
+}
+
+$source = [IO.File]::ReadAllText((Join-Path $sourceRoot 'BSLightingShader.ps.hlsl'))
+$source = Replace-Unique $source 'PS_OUTPUT PSMain(PS_INPUT input)' @'
+#include "../../shaders/SkyrimPbr.hlsli"
+
+PS_OUTPUT PSMain(PS_INPUT input)
+'@
+$motion = [regex]::Match($source, '(?s)    // motion vector\r?\n.*?(?=#if defined\(AMBIENT_SPECULAR\))')
+if (!$motion.Success) { throw 'Missing motion vector block.' }
+$source = Replace-Unique $source $motion.Value ''
+$alphaTest = @'
+#if defined(DO_ALPHA_TEST)
+    if (v_OutAlpha - AlphaTestRefCB.x < 0)
+    {
+        discard;
+    }
+#endif
+'@
+$lateAlpha = [regex]::Match($source, '(?m)^#if defined\(DO_ALPHA_TEST\)\r?\n    if \(v_OutAlpha - AlphaTestRefCB.x < 0\)\r?\n    \{\r?\n        discard;\r?\n    \}\r?\n#endif')
+if (!$lateAlpha.Success) { throw 'Missing alpha-test block.' }
+$source = Replace-Unique $source $lateAlpha.Value ''
+$source = Replace-Unique $source '    int v_TotalLightCount = min(7, NumLightNumShadowLight.x);' @'
+#if defined(DO_ALPHA_TEST)
+#if defined(ADDITIONAL_ALPHA_MASK)
+    const float v_OutAlpha = input.VertexColor.w * v_Diffuse.w;
+#else
+    const float v_OutAlpha = input.VertexColor.w * MaterialData.z * v_Diffuse.w;
+#endif
+#endif
+    int v_TotalLightCount = min(7, NumLightNumShadowLight.x);
+'@
+$source = Replace-Unique $source '    float v_OutAlpha = input.VertexColor.w * MaterialData.z * v_Diffuse.w;' @'
+#if !defined(DO_ALPHA_TEST)
+    float v_OutAlpha = input.VertexColor.w * MaterialData.z * v_Diffuse.w;
+#endif
+'@
+$source = Replace-Unique $source '    float v_OutAlpha = input.VertexColor.w * v_Diffuse.w;' @'
+#if !defined(DO_ALPHA_TEST)
+    float v_OutAlpha = input.VertexColor.w * v_Diffuse.w;
+#endif
+'@
+$source = Replace-Unique $source '    PS_OUTPUT output;' @'
+    PS_OUTPUT output;
+    const uint4 pbrState = NativePbrMaterialState.Load(0);
+    const bool hasPbrState = pbrState.x == 0x4E504252;
+    const uint pbrFlags = hasPbrState ? pbrState.z : 0;
+    const uint namedLayout = hasPbrState ? pbrState.y : 0;
+'@
+$source = Replace-Unique $source '    float2 v_TexCoords = input.TexCoords.xy;' @'
+    float2 v_TexCoords = input.TexCoords.xy;
+#if !defined(NATIVEPBR_BASIC) && defined(HAS_VIEW_DIRECTION_VECTOR_OUTPUT)
+    [branch] if ((pbrFlags & HeightMask) != 0) {
+#if defined(DRAW_IN_WORLDSPACE)
+        const float3x3 tangentBasis = float3x3(input.TangentWorldTransform0.xyz, input.TangentWorldTransform1.xyz, input.TangentWorldTransform2.xyz);
+#else
+        const float3x3 tangentBasis = float3x3(input.TangentModelTransform0.xyz, input.TangentModelTransform1.xyz, input.TangentModelTransform2.xyz);
+#endif
+        v_TexCoords = PbrHeightUV(v_TexCoords, mul(v_ViewDirectionVec, tangentBasis));
+    }
+#endif
+'@
+$source = Replace-Unique $source '    float3 v_DiffuseAccumulator = 0;' @'
+    __NATIVE_PBR_ALPHA_TEST__
+    bool usePbr = true;
+    [branch] if (namedLayout == 0) {
+        usePbr = IsNativePbrMask(pbrFlags);
+    }
+    const float4 maskChannels = SampleEnvironmentMask(v_TexCoords.xy, namedLayout, pbrFlags);
+    const float3 orm = namedLayout == 2 ? maskChannels.bgr : namedLayout == 3 ? maskChannels.brg : maskChannels.rgb;
+    const float specularMask = namedLayout == 3 ? maskChannels.a : 1.0;
+    const float3 reflection = reflect(-v_ViewDirectionVec, v_CommonSpaceNormal.xyz);
+    float3 v_OutDiffuse;
+    // The marker is uniform per draw: it reads fixed texels of the bound texture.
+    [branch] if (usePbr) {
+#if defined(DRAW_IN_WORLDSPACE)
+        const float3x3 pbrBasis = float3x3(input.TangentWorldTransform0.xyz, input.TangentWorldTransform1.xyz, input.TangentWorldTransform2.xyz);
+#else
+        const float3x3 pbrBasis = float3x3(input.TangentModelTransform0.xyz, input.TangentModelTransform1.xyz, input.TangentModelTransform2.xyz);
+#endif
+        const float3 meshNormal = float3(pbrBasis[0].z, pbrBasis[1].z, pbrBasis[2].z);
+        const float3 normalDx = ddx_fine(v_CommonSpaceNormal.xyz);
+        const float3 normalDy = ddy_fine(v_CommonSpaceNormal.xyz);
+#if defined(DEFSHADOW) || defined(SHADOW_DIR)
+        const float4 pbrShadows = v_ShadowMask;
+        const int pbrShadowCount = v_ShadowLightCount;
+#else
+        const float4 pbrShadows = 1;
+        const int pbrShadowCount = 0;
+#endif
+        float3 baseColor = v_Diffuse.rgb;
+        [branch] if (namedLayout != 0 && (pbrFlags & DecodeBaseSrgb) != 0) {
+            baseColor = PbrDecodeSrgb(baseColor);
+        }
+        v_OutDiffuse = ShadeSkyrimPbr(baseColor, input.VertexColor.rgb, orm, v_CommonSpaceNormal.xyz, v_ViewDirectionVec,
+            v_CommonSpaceVertexPos, reflection, meshNormal,
+            normalDx, normalDy, v_TexCoords.xy, dot(v_Normal.xyz, v_Normal.xyz), pbrShadows, v_TotalLightCount, pbrShadowCount, pbrBasis, specularMask, pbrState, pbrFlags);
+    } else {
+    float3 v_DiffuseAccumulator = 0;
+'@
+$source = Replace-Unique $source '    __NATIVE_PBR_ALPHA_TEST__' $alphaTest
+$source = Replace-Unique $source '            int v_ShadowMaskOffset = (int) dot(ShadowLightMaskSelect.xyzw, M_IdentityMatrix[currentLight].xyzw);' '            int v_ShadowMaskOffset = clamp((int)ShadowLightMaskSelect[currentLight], 0, 3);'
+$source = Replace-Unique $source '            v_ShadowedFactor = dot(v_ShadowMask.xyzw, M_IdentityMatrix[v_ShadowMaskOffset].xyzw);' '            v_ShadowedFactor = v_ShadowMask[v_ShadowMaskOffset];'
+$source = Replace-Unique $source '    float v_EnvMapMask = TexEnvMaskSampler.Sample(EnvMaskSampler, v_TexCoords.xy).x;' '    float v_EnvMapMask = orm.r;'
+$source = $source.Replace('TexDiffuseSampler.Sample(DiffuseSampler, v_TexCoords.xy)', 'SampleLiveDiffuse(v_TexCoords.xy, pbrFlags)')
+$source = $source.Replace('TexNormalSampler.Sample(NormalSampler, v_TexCoords.xy)', 'SampleLiveNormal(v_TexCoords.xy, pbrFlags)')
+$source = Replace-Unique $source '    float4 v_Diffuse = SampleLiveDiffuse(v_TexCoords.xy, pbrFlags).xyzw;' @'
+    float4 v_Diffuse = SampleLiveDiffuse(v_TexCoords.xy, pbrFlags).xyzw;
+#if defined(DO_ALPHA_TEST)
+    [branch] if (PbrAdvancedFeatures && (pbrFlags & HeightMask) != 0)
+        v_Diffuse.a = SampleLiveDiffuse(input.TexCoords.xy, pbrFlags).a;
+#endif
+'@
+$source = Replace-Unique $source '    float v_EnvMapScale = EnvmapData.x;' '    float v_EnvMapScale = LiveEnvironmentScale(pbrState, pbrFlags);'
+$source = Replace-Unique $source '    float v_HasEnvMapMask = EnvmapData.y;' '    float v_HasEnvMapMask = LiveEnvironmentMaskPresent(pbrFlags);'
+$source = Replace-Unique $source '    float3 v_ReflectionVec = 2 * dot(v_CommonSpaceNormal.xyz, v_ViewDirectionVec.xyz) * v_CommonSpaceNormal.xyz - v_ViewDirectionVec.xyz;' ''
+$source = Replace-Unique $source '    float3 v_EnvMapColor = TexEnvSampler.Sample(EnvSampler, v_ReflectionVec.xyz).xyz * v_EnvMapIntensity;' '    float3 v_EnvMapColor = SampleLiveEnvironment(reflection, pbrFlags) * v_EnvMapIntensity;'
+$source = Replace-Unique $source '    float3 v_OutDiffuse = v_DiffuseAccumulator.xyz * v_Diffuse.xyz * v_VertexColor.xyz;' '    v_OutDiffuse = v_DiffuseAccumulator.xyz * v_Diffuse.xyz * v_VertexColor.xyz;'
+$source = Replace-Unique $source '    float FirstPerson = ' ("    }" + [Environment]::NewLine + $motion.Value + '    float FirstPerson = ')
+$source = Replace-Unique $source 'input.FogParam.xyz, v_FogAmount)' 'input.FogParam.xyz, input.FogParam.w)'
+[IO.File]::WriteAllText((Join-Path $buildDirectory 'Lighting-pbr.ps.hlsl'), $source)
+
+$bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ShaderArchive).ProviderPath)
+if ($bytes.Length -lt 128 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 3) -ne 'BSA') {
+    throw 'Expected an original Skyrim SE Shaders.bsa archive.'
+}
+$encoding = [Text.Encoding]::Latin1
+$byteText = $encoding.GetString($bytes)
+
+function Read-Signature([byte[]]$Container, [string]$SignatureName) {
+    $count = [BitConverter]::ToUInt32($Container, 28)
+    for ($chunk = 0; $chunk -lt $count; $chunk++) {
+        $part = [BitConverter]::ToInt32($Container, 32 + $chunk * 4)
+        if ([Text.Encoding]::ASCII.GetString($Container, $part, 4) -ne $SignatureName) {
+            continue
+        }
+        $start = $part + 8
+        $entryCount = [BitConverter]::ToInt32($Container, $start)
+        $entryOffset = [BitConverter]::ToInt32($Container, $start + 4)
+        return @(for ($idx = 0; $idx -lt $entryCount; $idx++) {
+            $position = $start + $entryOffset + $idx * 24
+            $nameOffset = $start + [BitConverter]::ToInt32($Container, $position)
+            $end = [Array]::IndexOf($Container, [byte]0, $nameOffset)
+            $name = [Text.Encoding]::ASCII.GetString($Container, $nameOffset, $end - $nameOffset).ToLowerInvariant()
+            # Exclude used-mask, which may change when computing different lighting.
+            '{0}:{1}:{2}' -f $name, [Convert]::ToHexString($Container[($position + 4)..($position + 19)]), $Container[$position + 20]
+        })
+    }
+    throw "Missing DXBC signature $SignatureName"
+}
+
+$flags = [ordered]@{
+    VC = 0x1
+    SKINNED = 0x2
+    SPECULAR = 0x200
+    SHADOW_DIR = 0x2000
+    DEFSHADOW = 0x4000
+    AMBIENT_SPECULAR = 0x20000
+    DO_ALPHA_TEST = 0x100000
+    CHARACTER_LIGHT = 0x400000
+    ADDITIONAL_ALPHA_MASK = 0x800000
+}
+$supportedFlags = 0
+foreach ($flag in $flags.Values) { $supportedFlags = $supportedFlags -bor $flag }
+$tag = [regex]::Escape($encoding.GetString([BitConverter]::GetBytes([uint32]0x11223344)))
+$techniques = @{}
+foreach ($record in [regex]::Matches($byteText, $tag + '(?s:(?=.{76}DXBC))')) {
+    $header = $record.Index
+    $technique = [BitConverter]::ToInt32($bytes, $header + 8)
+    if (($technique -band (-bnot $supportedFlags)) -ne 0x01000000 -or $header + 108 -gt $bytes.Length -or
+        [BitConverter]::ToUInt32($bytes, $header + 4) -ne [BitConverter]::ToUInt32($bytes, $header + 104)) {
+        continue
+    }
+    if ($techniques.ContainsKey($technique)) { $techniques[$technique] = $null }
+    else { $techniques[$technique] = $header + 80 }
+}
+$validated = [Collections.Generic.List[IO.FileInfo]]::new()
+$techniqueManifest = [Collections.Generic.List[string]]::new()
+foreach ($technique in ($techniques.Keys | Sort-Object)) {
+    $offset = $techniques[$technique]
+    if ($null -eq $offset) { continue }
+    $length = [BitConverter]::ToInt32($bytes, $offset + 24)
+    if ($length -lt 32 -or $length -gt $bytes.Length - $offset) {
+        throw 'Invalid DXBC length in shader archive.'
+    }
+    $original = [byte[]]::new($length)
+    [Array]::Copy($bytes, $offset, $original, 0, $length)
+    $shaderId = [Convert]::ToHexString($original[4..19]).ToLowerInvariant()
+    $file = Join-Path $buildDirectory ('{0:x8}.hlsl' -f $technique)
+    $wrapper = @('#define PIXELSHADER', '#define ENVMAP')
+    if ($Basic) { $wrapper += '#define NATIVEPBR_BASIC' }
+    foreach ($flag in $flags.Keys) {
+        if ($technique -band $flags[$flag]) {
+            $wrapper += "#define $flag"
+        }
+    }
+    $wrapper += @(
+        '#include "../../shaders/NativePBR.hlsli"',
+        '#include "../../vendor/aers/Lighting/include/Defines.h"',
+        '#include "../../vendor/aers/Lighting/include/InputOutput.h"',
+        '#include "../../vendor/aers/Lighting/include/ConstantBuffers.h"',
+        '#include "Lighting-pbr.ps.hlsl"'
+    )
+    [IO.File]::WriteAllLines($file, $wrapper)
+    $temporary = Join-Path $buildDirectory "$shaderId.cso"
+    & (Join-Path $PSScriptRoot 'Compile-Shader.ps1') -Source $file -EntryPoint PSMain -Output $temporary | Out-Null
+    $compiled = [IO.File]::ReadAllBytes($temporary)
+    $compatible = $true
+    foreach ($signature in @('ISGN', 'OSGN')) {
+        $before = @(Read-Signature $original $signature)
+        $after = @(Read-Signature $compiled $signature)
+        if (Compare-Object $before $after) {
+            Write-Warning ('Skipped {0:x8} because {1} differs from the original.' -f $technique, $signature)
+            $compatible = $false
+        }
+    }
+    $bindingPattern = '(?m)^dcl_(?:constantbuffer\b|resource_|sampler\b)[^\r\n]*'
+    $originalBindings = @([regex]::Matches([NativePbr.ShaderCompiler]::Disassemble($original), $bindingPattern).Value)
+    $compiledBindings = @([regex]::Matches([NativePbr.ShaderCompiler]::Disassemble($compiled), $bindingPattern).Value)
+    $nativePbrBindings = @(
+        'dcl_resource_buffer (uint,uint,uint,uint) t122'
+        'dcl_resource_texture2d (float,float,float,float) t123'
+        'dcl_resource_texture2d (float,float,float,float) t124'
+        'dcl_resource_texturecube (float,float,float,float) t125'
+        'dcl_resource_texture2d (float,float,float,float) t126'
+        'dcl_resource_texturecube (float,float,float,float) t121'
+        'dcl_resource_texturecube (float,float,float,float) t120'
+    )
+    if (!$Basic) {
+        $nativePbrBindings += @(
+            'dcl_resource_texture2d (float,float,float,float) t116'
+            'dcl_resource_texture2d (float,float,float,float) t117'
+            'dcl_resource_texture2d (float,float,float,float) t118'
+            'dcl_resource_buffer (float,float,float,float) t119'
+        )
+    }
+    if (Compare-Object ($originalBindings + $nativePbrBindings) $compiledBindings) {
+        Write-Warning ('Skipped {0:x8} because its D3D11 resource declarations differ.' -f $technique)
+        $compatible = $false
+    }
+    if ($compatible) {
+        $validated.Add((Get-Item -LiteralPath $temporary))
+        $techniqueManifest.Add(('{0:x8} {1}' -f $technique, $shaderId))
+        '{0:x8} {1}' -f $technique, $shaderId
+    }
+}
+if ($validated.Count -eq 0) {
+    throw 'No tested Skyrim pixel shader variants passed the signature check.'
+}
+$null = New-Item -ItemType Directory -Path $OutputDirectory -Force
+$manifest = Join-Path $OutputDirectory 'generated-shaders.txt'
+$names = @($validated.Name)
+foreach ($file in $validated) { Copy-Item -LiteralPath $file.FullName -Destination $OutputDirectory -Force }
+if (Test-Path -LiteralPath $manifest) {
+    foreach ($name in Get-Content -LiteralPath $manifest) {
+        $previous = Join-Path $OutputDirectory $name
+        if ($name -cmatch '^[0-9a-f]{32}\.cso$' -and $name -cnotin $names -and (Test-Path -LiteralPath $previous -PathType Leaf)) {
+            Remove-Item -LiteralPath $previous
+        }
+    }
+}
+[IO.File]::WriteAllLines([IO.Path]::GetFullPath($manifest), [string[]]$names)
+[IO.File]::WriteAllLines([IO.Path]::GetFullPath((Join-Path $OutputDirectory 'techniques.txt')), $techniqueManifest)
+"Compiled and checked $($validated.Count) shader variants."

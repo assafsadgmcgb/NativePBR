@@ -1,0 +1,3 @@
+# Data-relative paths, one per line. This list is read at game startup.
+# Optional fallback for files opened by another plugin rather than Skyrim.
+# meshes\example\equipment.nif
