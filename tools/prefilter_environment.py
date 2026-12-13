@@ -75,6 +75,35 @@ def filter_face(image, directions, roughness, sample_count):
     return result.reshape(directions.shape)
 
 
+def write_cube(output, faces, size, texel_bytes, dxgi_format):
+    mips = len(faces[0])
+    header = (124, 0x2100F, size, size, size * texel_bytes, 0, mips, *([0] * 11),
+              32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0,
+              0x401008, 0xFE00, 0, 0, 0)
+    with output.open("wb") as stream:
+        stream.write(b"DDS " + struct.pack("<31I5I", *header, dxgi_format, 3, 4, 1, 3))
+        for face in faces:
+            stream.writelines(face)
+
+
+def bake_legacy_cube(image, size, exposure, output):
+    faces = []
+    for directions in cube_directions(size):
+        linear = np.clip(sky_lookup(image, directions) * exposure, 0, 1)
+        rgb = np.where(linear < 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
+        rgba = np.ones((size, size, 4), dtype=np.float32)
+        rgba[..., :3] = rgb
+        mips = []
+        while True:
+            mips.append(np.rint(rgba * 255).astype(np.uint8).tobytes())
+            side = rgba.shape[0] // 2
+            if side == 0:
+                break
+            rgba = rgba.reshape(side, 2, side, 2, 4).mean(axis=(1, 3))
+        faces.append(mips)
+    write_cube(output, faces, size, 4, 28)
+
+
 def bake_cube(image, size, samples, exposure, output):
     # Keep multiple directions per face in the diffuse irradiance mip.
     diffuse_probe = output.name.lower().endswith("_ibl.dds")
@@ -88,14 +117,7 @@ def bake_cube(image, size, samples, exposure, output):
             rgba = np.ones((*filtered.shape[:2], 4), dtype="<f2")
             rgba[:, :, :3] = np.clip(filtered * exposure, 0, 65504)
             faces[face].append(rgba.tobytes())
-    # DX10 header: RGBA16_FLOAT, 2D cube, one cube in the array.
-    header = (124, 0x2100F, size, size, size * 8, 0, mips, *([0] * 11),
-              32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0,
-              0x401008, 0xFE00, 0, 0, 0)
-    with output.open("wb") as stream:
-        stream.write(b"DDS " + struct.pack("<31I5I", *header, 10, 3, 4, 1, 3))
-        for face in faces:
-            stream.writelines(face)
+    write_cube(output, faces, size, 8, 10)
 
 
 def main():
@@ -105,7 +127,10 @@ def main():
     parser.add_argument("--size", type=int, default=128)
     parser.add_argument("--samples", type=int, default=256)
     parser.add_argument("--exposure", type=float, default=1)
+    parser.add_argument("--reference-ldr", type=Path, help="Also write the clipped scene as an RGBA8 box-mip reference.")
     args = parser.parse_args()
+    if args.reference_ldr and args.reference_ldr.resolve() == args.cube.resolve():
+        parser.error("The HDR and LDR outputs must be separate files.")
     if args.size < 2 or args.size & (args.size - 1) or args.samples < 2:
         parser.error("size must be a power of two and samples must be at least two")
     if args.cube.name.lower().endswith("_ibl.dds") and args.size < 8:
@@ -115,7 +140,10 @@ def main():
     image = np.load(args.linear_image).astype(np.float32)
     if image.ndim != 3 or image.shape[2] != 3 or not np.isfinite(image).all():
         parser.error("the linear image must contain finite RGB data")
-    bake_cube(np.maximum(image, 0), args.size, args.samples, args.exposure, args.cube)
+    image = np.maximum(image, 0)
+    bake_cube(image, args.size, args.samples, args.exposure, args.cube)
+    if args.reference_ldr:
+        bake_legacy_cube(image, args.size, args.exposure, args.reference_ldr)
 
 
 if __name__ == "__main__":

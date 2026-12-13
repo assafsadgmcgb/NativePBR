@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -22,9 +23,8 @@ namespace NativePbr
     {
         using Microsoft::WRL::ComPtr;
         using PresentCall = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
-        constexpr UINT side = 32;
-        constexpr UINT mipCount = 6;
-        constexpr ULONGLONG updateInterval = 200;
+        constexpr UINT side = 64;
+        constexpr UINT mipCount = 7;
         constexpr ULONGLONG maxPendingAge = 500;
         constexpr ULONGLONG maxPublishedAge = 1500;
 
@@ -38,12 +38,20 @@ namespace NativePbr
         constexpr std::size_t playerPositionOffset = 0x54; // TESObjectREFR::data.location
         constexpr float historyRadius = 512.f;
         constexpr std::uintptr_t calendarSingleton = 0x1ec0a80; // Address Library 514287
+        // Skyrim SE 1.5.97: PlayerCamera::GetSingleton (Address Library 514642),
+        // TESCamera::cameraRoot/currentState and NiAVObject::world (CommonLibSSE).
+        constexpr std::uintptr_t cameraSingleton = 0x2ec59b8;
+        constexpr std::size_t cameraRootOffset = 0x20;
+        constexpr std::size_t cameraStateOffset = 0x28;
+        constexpr std::size_t cameraWorldOffset = 0x7c;
 
         struct Cube
         {
             ComPtr<ID3D11Texture2D> texture;
             ComPtr<ID3D11ShaderResourceView> base;
             ComPtr<ID3D11ShaderResourceView> filtered;
+            ComPtr<ID3D11ShaderResourceView> distance, origin;
+            ComPtr<ID3D11UnorderedAccessView> distanceOutput, originOutput;
             std::array<ComPtr<ID3D11UnorderedAccessView>, mipCount> mips;
         };
 
@@ -68,6 +76,28 @@ namespace NativePbr
         {
             const float x = to[0] - from[0], y = to[1] - from[1], z = to[2] - from[2];
             return x * x + y * y + z * z;
+        }
+
+        struct CameraPose
+        {
+            const void* state = nullptr;
+            std::array<float, 9> basis{};
+            Position position{};
+        };
+
+        bool IsCameraCut(const CameraPose& previous, const CameraPose& current)
+        {
+            if (!previous.state) return false;
+            if (previous.state != current.state) return true;
+            constexpr float cutDistance = 160.f;
+            if (MovementSquared(previous.position, current.position) > cutDistance * cutDistance) return true;
+            // trace(R_previous^T R_current) = 1 + 2 cos(relative rotation).
+            // Reserve resets for unusually large single-frame rotations (over 105 degrees).
+            constexpr float cutTrace = 0.4823619f;
+            float trace = 0.f;
+            for (std::size_t i = 0; i < previous.basis.size(); ++i)
+                trace += previous.basis[i] * current.basis[i];
+            return trace < cutTrace;
         }
 
         struct PendingUpdate
@@ -96,16 +126,23 @@ namespace NativePbr
             ComPtr<ID3D11ComputeShader> capture, summarize, prefilter;
             ComPtr<ID3D11ShaderResourceView> lighting;
             ComPtr<ID3D11UnorderedAccessView> lightingOutput;
-            ComPtr<ID3D11SamplerState> sampler;
+            ComPtr<ID3D11SamplerState> sampler, pointSampler;
+            ComPtr<ID3D11Texture2D> captureMips;
+            ComPtr<ID3D11ShaderResourceView> captureMipView;
             ComPtr<ID3D11Buffer> cameraSnapshot;
             UINT cameraSnapshotSize = 0;
-            std::array<ComPtr<ID3D11Buffer>, mipCount + 1> constants;
+            std::array<ComPtr<ID3D11Buffer>, mipCount> constants;
+            ComPtr<ID3D11Buffer> captureParameters;
             std::array<Cube, 2> cubes;
             CaptureInput input;
             SceneKey publishedScene;
-            Position historyOrigin{};
+            Position historyOrigin{}, previousCapturePosition{};
+            ULONGLONG previousCaptureTime = 0;
             PendingUpdate pending;
             GameTime previousTime;
+            CameraPose previousCamera;
+            unsigned historyEpoch = 0;
+            bool comparedCameraThisFrame = false;
             ULONGLONG lastPresent = 0, nextUpdate = 0, updated = 0, firstPublication = 0;
             ULONGLONG switchTime = 0;
             float switchAmount = 1.f;
@@ -118,6 +155,7 @@ namespace NativePbr
             char readbackPhase[24]{};
         };
         Probe probe;
+        std::atomic<unsigned> requestedHistoryEpoch{0};
         LogFunction probeLog = nullptr;
         PatchFunction patchPresent = nullptr;
         bool installAttempted = false;
@@ -126,6 +164,60 @@ namespace NativePbr
         T Field(const void* base, std::size_t offset)
         {
             return *reinterpret_cast<const T*>(static_cast<const unsigned char*>(base) + offset);
+        }
+
+        CameraPose ReadCameraPose()
+        {
+            const auto* game = reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+            const auto* camera = Field<const void*>(game, cameraSingleton);
+            if (!camera) return {};
+            const auto* root = Field<const void*>(camera, cameraRootOffset);
+            const auto* state = Field<const void*>(camera, cameraStateOffset);
+            if (!root || !state) return {};
+            const auto basis = Field<std::array<float, 9>>(root, cameraWorldOffset);
+            const auto position = Field<Position>(root, cameraWorldOffset + sizeof(basis));
+            const auto finite = [](float x) { return std::isfinite(x); };
+            if (!std::all_of(basis.begin(), basis.end(), finite) ||
+                !std::all_of(position.begin(), position.end(), finite)) return {};
+            return {state, basis, position};
+        }
+
+        void InvalidateProbeHistory()
+        {
+            // Render thread only. Cancel unpublished GGX work and captured input, and
+            // hide published SRVs; keep GPU allocations for the next cold capture.
+            probe.input = {};
+            probe.pending = {};
+            probe.publishedScene = {};
+            probe.updated = 0;
+            probe.firstPublication = 0;
+            probe.nextUpdate = 0;
+            probe.historyOrigin = {};
+            probe.previousCapturePosition = {};
+            probe.previousCaptureTime = 0;
+            probe.previousTime = {};
+            probe.probeReadbackDone.Reset();
+        }
+
+        void ConsumeRequestedHistoryReset()
+        {
+            const auto requested = requestedHistoryEpoch.load(std::memory_order_acquire);
+            if (requested != probe.historyEpoch) {
+                probe.historyEpoch = requested;
+                InvalidateProbeHistory();
+                probe.previousCamera = {};
+                probe.comparedCameraThisFrame = false;
+            }
+        }
+
+        void CheckProbeHistory()
+        {
+            ConsumeRequestedHistoryReset();
+            if (probe.comparedCameraThisFrame) return;
+            probe.comparedCameraThisFrame = true;
+            const auto current = ReadCameraPose();
+            if (IsCameraCut(probe.previousCamera, current)) InvalidateProbeHistory();
+            probe.previousCamera = current;
         }
 
         void CheckProbeReadback()
@@ -174,6 +266,46 @@ namespace NativePbr
             work->End(probe.probeReadbackDone.Get());
         }
 
+        bool CreateReprojectionViews(ID3D11Device* device, Cube& cube)
+        {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = desc.Height = side;
+            desc.MipLevels = 1;
+            desc.ArraySize = 6;
+            desc.Format = DXGI_FORMAT_R32_FLOAT;
+            desc.SampleDesc.Count = 1;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+            ComPtr<ID3D11Texture2D> distances;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &distances))) return false;
+
+            D3D11_SHADER_RESOURCE_VIEW_DESC input{};
+            input.Format = desc.Format;
+            input.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+            input.TextureCube.MipLevels = 1;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC output{};
+            output.Format = desc.Format;
+            output.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+            output.Texture2DArray.ArraySize = desc.ArraySize;
+            if (FAILED(device->CreateShaderResourceView(distances.Get(), &input, &cube.distance)) ||
+                FAILED(device->CreateUnorderedAccessView(distances.Get(), &output, &cube.distanceOutput))) return false;
+
+            const D3D11_BUFFER_DESC originDesc{16, D3D11_USAGE_DEFAULT,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+            ComPtr<ID3D11Buffer> origin;
+            if (FAILED(device->CreateBuffer(&originDesc, nullptr, &origin))) return false;
+            input = {};
+            input.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            input.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            input.Buffer.NumElements = 1;
+            output = {};
+            output.Format = input.Format;
+            output.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            output.Buffer.NumElements = 1;
+            return SUCCEEDED(device->CreateShaderResourceView(origin.Get(), &input, &cube.origin)) &&
+                SUCCEEDED(device->CreateUnorderedAccessView(origin.Get(), &output, &cube.originOutput));
+        }
+
         bool CreateCube(ID3D11Device* device, Cube& cube)
         {
             D3D11_TEXTURE2D_DESC desc{};
@@ -202,6 +334,41 @@ namespace NativePbr
             }
             return true;
         }
+
+        void CreateCaptureMips(ID3D11Device* device)
+        {
+            constexpr auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            UINT support = 0;
+            if (FAILED(device->CheckFormatSupport(format, &support)) || !(support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN))
+                return;
+
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = desc.Height = side;
+            desc.MipLevels = mipCount;
+            desc.ArraySize = 6;
+            desc.Format = format;
+            desc.SampleDesc.Count = 1;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            ComPtr<ID3D11Texture2D> texture;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return;
+
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = format;
+            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+            view.TextureCube.MipLevels = mipCount;
+            if (SUCCEEDED(device->CreateShaderResourceView(texture.Get(), &view, &probe.captureMipView)))
+                probe.captureMips = std::move(texture);
+        }
+
+        struct ProbeParameters
+        {
+            UINT resetHistory;
+            float roughness;
+            float historyRetention;
+            float disableReprojection;
+        };
+        static_assert(sizeof(ProbeParameters) == 16);
 
         bool InitializeGpu(ID3D11Device* device)
         {
@@ -233,17 +400,24 @@ namespace NativePbr
             sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
             sampler.MaxLOD = D3D11_FLOAT32_MAX;
             if (FAILED(device->CreateSamplerState(&sampler, &probe.sampler))) return false;
-            for (UINT i = 0; i <= mipCount; ++i) {
-                struct Parameters { UINT reset; float roughness; float padding[2]; };
-                const Parameters parameters{i == mipCount ? 1u : 0u, float(i) / (mipCount - 1), {}};
-                D3D11_BUFFER_DESC desc{};
-                desc.ByteWidth = sizeof(parameters);
-                desc.Usage = D3D11_USAGE_IMMUTABLE;
-                desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            if (FAILED(device->CreateSamplerState(&sampler, &probe.pointSampler))) return false;
+            D3D11_BUFFER_DESC parametersDesc{};
+            parametersDesc.ByteWidth = sizeof(ProbeParameters);
+            parametersDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            parametersDesc.Usage = D3D11_USAGE_DEFAULT;
+            if (FAILED(device->CreateBuffer(&parametersDesc, nullptr, &probe.captureParameters))) return false;
+            parametersDesc.Usage = D3D11_USAGE_IMMUTABLE;
+            for (UINT mip = 1; mip < mipCount; ++mip) {
+                const ProbeParameters parameters{0, float(mip) / (mipCount - 1), 0.f, 0.f};
                 const D3D11_SUBRESOURCE_DATA data{&parameters, 0, 0};
-                if (FAILED(device->CreateBuffer(&desc, &data, &probe.constants[i]))) return false;
+                if (FAILED(device->CreateBuffer(&parametersDesc, &data, &probe.constants[mip]))) return false;
             }
-            return CreateCube(device, probe.cubes[0]) && CreateCube(device, probe.cubes[1]);
+            for (auto& cube : probe.cubes) {
+                if (!CreateCube(device, cube) || !CreateReprojectionViews(device, cube)) return false;
+            }
+            CreateCaptureMips(device);
+            return true;
         }
 
         bool Submit()
@@ -254,22 +428,37 @@ namespace NativePbr
             return true;
         }
 
-        bool Capture(const CaptureInput& input, bool reset)
+        bool Capture(const CaptureInput& input, bool reset, float retention)
         {
             auto& output = probe.cubes[1 - probe.published];
             auto* work = probe.work.Get();
             work->CSSetShader(probe.capture.Get(), nullptr, 0);
+            work->CSSetSamplers(1, 1, probe.pointSampler.GetAddressOf());
             work->CSSetSamplers(0, 1, probe.sampler.GetAddressOf());
-            work->CSSetConstantBuffers(0, 1, probe.constants[reset ? mipCount : 0].GetAddressOf());
+            const ProbeParameters parameters{reset ? 1u : 0u, 0.f, retention, ProbeReprojectionEnabled() ? 0.f : 1.f};
+            work->UpdateSubresource(probe.captureParameters.Get(), 0, nullptr, &parameters, 0, 0);
+            work->CSSetConstantBuffers(0, 1, probe.captureParameters.GetAddressOf());
             work->CSSetConstantBuffers1(1, 1, input.frame.GetAddressOf(), &input.firstConstant, &input.constantCount);
+            const auto& previous = probe.cubes[probe.published];
             ID3D11ShaderResourceView* resources[]{input.color.Get(), input.depth.Get(),
-                reset ? nullptr : probe.cubes[probe.published].base.Get()};
-            work->CSSetShaderResources(0, 3, resources);
-            work->CSSetUnorderedAccessViews(0, 1, output.mips[0].GetAddressOf(), nullptr);
+                reset ? nullptr : previous.base.Get(), nullptr,
+                reset ? nullptr : previous.origin.Get(), reset ? nullptr : previous.distance.Get()};
+            work->CSSetShaderResources(0, ARRAYSIZE(resources), resources);
+            ID3D11UnorderedAccessView* outputs[]{output.mips[0].Get(), nullptr,
+                output.distanceOutput.Get(), output.originOutput.Get()};
+            work->CSSetUnorderedAccessViews(0, ARRAYSIZE(outputs), outputs, nullptr);
             work->Dispatch(side / 8, side / 8, 6);
 
-            ID3D11UnorderedAccessView* none = nullptr;
-            work->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
+            ID3D11UnorderedAccessView* cleared[ARRAYSIZE(outputs)]{};
+            work->CSSetUnorderedAccessViews(0, ARRAYSIZE(cleared), cleared, nullptr);
+            if (probe.captureMipView) {
+                for (UINT face = 0; face < 6; ++face) {
+                    const UINT subresource = D3D11CalcSubresource(0, face, mipCount);
+                    work->CopySubresourceRegion(probe.captureMips.Get(), subresource, 0, 0, 0,
+                        output.texture.Get(), subresource, nullptr);
+                }
+                work->GenerateMips(probe.captureMipView.Get());
+            }
             work->CSSetShader(probe.summarize.Get(), nullptr, 0);
             work->CSSetShaderResources(2, 1, output.base.GetAddressOf());
             work->CSSetUnorderedAccessViews(1, 1, probe.lightingOutput.GetAddressOf(), nullptr);
@@ -285,7 +474,8 @@ namespace NativePbr
             auto* work = probe.work.Get();
             work->CSSetShader(probe.prefilter.Get(), nullptr, 0);
             work->CSSetSamplers(0, 1, probe.sampler.GetAddressOf());
-            ID3D11ShaderResourceView* resources[]{output.base.Get(), probe.lighting.Get()};
+            auto* filterSource = probe.captureMipView ? probe.captureMipView.Get() : output.base.Get();
+            ID3D11ShaderResourceView* resources[]{filterSource, probe.lighting.Get()};
             work->CSSetShaderResources(2, 2, resources);
             for (UINT mip = pending.nextMip; mip < endMip; ++mip) {
                 work->CSSetConstantBuffers(0, 1, probe.constants[mip].GetAddressOf());
@@ -346,6 +536,8 @@ namespace NativePbr
         HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain, UINT interval, UINT flags)
         {
             if (chain == probe.swap && !(flags & DXGI_PRESENT_TEST)) {
+                CheckProbeHistory();
+                probe.comparedCameraThisFrame = false;
                 const auto now = GetTickCount64();
                 const auto duration = ProbeTransitionMilliseconds();
                 const bool requested = DynamicProbeRequested();
@@ -398,8 +590,15 @@ namespace NativePbr
                 } else if (current.cell && input.frame && input.color.Get() == current.color &&
                     input.depth.Get() == current.depth && now >= probe.nextUpdate) {
                     const bool reset = !probe.updated;
-                    probe.nextUpdate = now + updateInterval;
-                    if (Capture(input, reset)) {
+                    probe.nextUpdate = now + ProbeCaptureMilliseconds();
+                    // Decay in real time so a different capture interval does not change persistence.
+                    // Translation invalidates screen-derived directions faster than standing still.
+                    const float seconds = reset ? 0.f : float(now - probe.previousCaptureTime) * 0.001f;
+                    const float travel = reset ? 0.f : std::sqrt(MovementSquared(probe.previousCapturePosition, position));
+                    const float retention = reset ? 0.f : std::exp(-0.204f * seconds - travel / 128.f);
+                    if (Capture(input, reset, retention)) {
+                        probe.previousCaptureTime = now;
+                        probe.previousCapturePosition = position;
                         if (reset) probe.historyOrigin = position;
                         probe.pending = {current, now, 1, reset};
                     }
@@ -428,6 +627,12 @@ namespace NativePbr
     {
         probeLog = log;
         patchPresent = patch;
+    }
+
+    void RequestDynamicProbeHistoryReset() noexcept
+    {
+        // SKSE lifecycle callback may run off the render thread; publish intent only.
+        requestedHistoryEpoch.fetch_add(1, std::memory_order_release);
     }
 
     static void InstallDynamicProbe(IDXGISwapChain* chain, ID3D11DeviceContext* context, const void* renderer)
@@ -463,7 +668,9 @@ namespace NativePbr
             if (!chain) return;
             InstallDynamicProbe(chain, context, renderer);
         }
-        if (context != probe.immediate || probe.input.frame || probe.pending.nextMip ||
+        if (context != probe.immediate) return;
+        CheckProbeHistory();
+        if (probe.input.frame || probe.pending.nextMip ||
             GetTickCount64() < probe.nextUpdate) return;
         ComPtr<ID3D11RenderTargetView> target;
         ComPtr<ID3D11DepthStencilView> depthTarget;
@@ -533,10 +740,13 @@ namespace NativePbr
         }
     }
 
-    ID3D11ShaderResourceView* DynamicProbeView(ID3D11DeviceContext* context, float& opacity)
+    ID3D11ShaderResourceView* DynamicProbeView(ID3D11DeviceContext* context, float& opacity, ID3D11ShaderResourceView** hitDistance)
     {
         opacity = 0.f;
-        if (context != probe.immediate || !probe.updated ||
+        if (hitDistance) *hitDistance = nullptr;
+        if (context != probe.immediate) return nullptr;
+        CheckProbeHistory();
+        if (!probe.updated ||
             (!DynamicProbeRequested() && MaterialPreviewBypassed())) return nullptr;
         const auto now = GetTickCount64();
         const auto age = now - probe.updated;
@@ -565,6 +775,9 @@ namespace NativePbr
             opacity = std::round(16.f * std::min({entering, expiration, travel, smooth(probe.switchAmount)})) / 16.f;
         }
         if (!duration && !DynamicProbeRequested()) opacity = 0.f;
-        return opacity > 0.f ? probe.cubes[probe.published].filtered.Get() : nullptr;
+        if (opacity <= 0.f) return nullptr;
+        const auto& published = probe.cubes[probe.published];
+        if (hitDistance) *hitDistance = published.distance.Get();
+        return published.filtered.Get();
     }
 }

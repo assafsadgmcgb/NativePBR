@@ -30,6 +30,13 @@ VS_OUTPUT VaryingReflection(uint vertex : SV_VertexID)
     return output;
 }
 
+VS_OUTPUT ReflectionProfile(uint vertex : SV_VertexID)
+{
+    VS_OUTPUT output = Main(vertex);
+    output.ViewDirectionVec.xy = 2.0 * output.TexCoords.xy - 1.0;
+    return output;
+}
+
 VS_OUTPUT GrazingView(uint vertex : SV_VertexID)
 {
     VS_OUTPUT output = Main(vertex);

@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "LightingSettings.h"
+#include "LightInteropPreflight.h"
+#include "MaterialRoute57.h"
+#include <intrin.h>
 #include "DynamicProbe.h"
 #include "MaterialBinding.h"
 #include "NifMaterialReload.h"
@@ -70,7 +73,7 @@ namespace
     struct Replacement
     {
         ShaderId originalId{};
-        std::vector<unsigned char> bytecode, basicBytecode;
+        std::vector<unsigned char> bytecode, basicBytecode, dryBytecode;
     };
 
     struct DeviceHook
@@ -84,6 +87,10 @@ namespace
     std::vector<DeviceHook> deviceHooks;
     std::atomic<DeviceFactory> originalDeviceFactory{ nullptr };
     std::atomic_bool materialHooksReady;
+    std::atomic_bool deferEnbReplacement;
+    std::atomic<HMODULE> routeLamp{};
+    constexpr GUID materialRoute57Tag{0xf3e15ab8,0x778f,0x484b,{0xa8,0x27,0x35,0xb6,0x06,0xcc,0xcd,0xc2}};
+
     SRWLOCK deviceLock = SRWLOCK_INIT;
     std::wstring logPath;
 
@@ -118,7 +125,7 @@ namespace
         }
     }
 
-    void LogDeviceFactoryOwner(const void* address)
+    bool DetectEnbFactory(const void* address)
     {
         HMODULE module = nullptr;
         if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -131,6 +138,11 @@ namespace
                 Log(message.c_str());
             }
         }
+        const auto enbExports = [](HMODULE candidate) {
+            return candidate && GetProcAddress(candidate, "ENBGetSDKVersion") &&
+                GetProcAddress(candidate, "ENBGetRenderInfo");
+        };
+        return enbExports(module) || enbExports(GetModuleHandleW(L"d3d11.dll"));
     }
 
     bool ValidDxbc(const void* bytes, std::size_t size)
@@ -185,20 +197,21 @@ namespace
                 replacement.originalId[i] = static_cast<unsigned char>(
                     (HexDigit(filename[2 * i]) << 4) | HexDigit(filename[2 * i + 1]));
             }
-            const HANDLE basicFile = CreateFileW((directory + L"Basic\\" + filename).c_str(), GENERIC_READ,
-                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (basicFile != INVALID_HANDLE_VALUE) {
-                const DWORD size = GetFileSize(basicFile, nullptr);
+            const auto loadVariant = [&](const wchar_t* folder, std::vector<unsigned char>& bytecode) {
+                const HANDLE variantFile = CreateFileW((directory + folder + filename).c_str(), GENERIC_READ,
+                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (variantFile == INVALID_HANDLE_VALUE) return;
+                const DWORD size = GetFileSize(variantFile, nullptr);
                 if (size && size <= maxReplacementSize) {
-                    replacement.basicBytecode.resize(size);
-                    DWORD basicRead = 0;
-                    if (!ReadFile(basicFile, replacement.basicBytecode.data(), size, &basicRead, nullptr) ||
-                        basicRead != size || !ValidDxbc(replacement.basicBytecode.data(), size)) {
-                        replacement.basicBytecode.clear();
-                    }
+                    bytecode.resize(size);
+                    DWORD bytesRead = 0;
+                    if (!ReadFile(variantFile, bytecode.data(), size, &bytesRead, nullptr) || bytesRead != size ||
+                        !ValidDxbc(bytecode.data(), size)) bytecode.clear();
                 }
-                CloseHandle(basicFile);
-            }
+                CloseHandle(variantFile);
+            };
+            loadVariant(L"Basic\\", replacement.basicBytecode);
+            loadVariant(L"Dry\\", replacement.dryBytecode);
             replacements.push_back(std::move(replacement));
         } while (FindNextFileW(search, &entry));
         FindClose(search);
@@ -282,6 +295,7 @@ namespace
     HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D11Device* device, const void* bytes, SIZE_T length,
         ID3D11ClassLinkage* linkage, ID3D11PixelShader** output)
     {
+        const auto caller = _ReturnAddress();
         auto** table = *reinterpret_cast<void***>(device);
         AcquireSRWLockShared(&deviceLock);
         const auto hook = std::find_if(deviceHooks.begin(), deviceHooks.end(),
@@ -294,23 +308,58 @@ namespace
         if (output && ValidDxbc(bytes, length)) {
             ShaderId id;
             std::memcpy(id.data(), static_cast<const unsigned char*>(bytes) + 4, id.size());
+            using namespace NativePbr::MaterialRoute57;
+            const auto lamp = routeLamp.load(std::memory_order_relaxed);
+            if (lamp && length == lampByteCount && id == lampId) {
+                HMODULE sender{};
+                const bool owner = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(caller), &sender)
+                    && sender == lamp;
+                const auto technique = techniques.find(onlyTechnique);
+                const auto deferred = deferEnbReplacement.load(std::memory_order_relaxed);
+                const Bytes original{static_cast<const unsigned char*>(bytes), length};
+                bool signatures = false;
+                if (owner && !linkage && deferred && technique != techniques.end() &&
+                    technique->second->originalId == originalId) {
+                    const auto& r = *technique->second;
+                    signatures = SameIo(original, r.bytecode) && SameIo(original, r.basicBytecode) &&
+                        SameIo(original, r.dryBytecode);
+                }
+                const bool eligible = Approve({true, deferred, true, owner, !linkage, signatures});
+                // Preserve the original creation; routing is per named draw, never global.
+                const HRESULT result = create(device, bytes, length, linkage, output);
+                if (SUCCEEDED(result) && *output) {
+                    NativePbr::TagOriginalShaderId(*output, id.data());
+                    const BYTE stamp = 1;
+                    if (eligible && SUCCEEDED((*output)->SetPrivateData(materialRoute57Tag, sizeof(stamp), &stamp))) {
+                        NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::validated);
+                        Log("NativePBR Route57: approved scoped 1.2.0 candidate; original shader creation preserved.\n");
+                    } else {
+                        Log("NativePBR Route57: known shader refused by caller, linkage, signature, or ENB gate.\n");
+                    }
+                }
+                return result;
+            }
+
             const auto replacement = std::lower_bound(replacements.begin(), replacements.end(), id,
                 [](const Replacement& entry, const ShaderId& key) { return entry.originalId < key; });
             if (replacement != replacements.end() && replacement->originalId == id) {
-                ID3D11PixelShader* shader = nullptr;
-                const HRESULT result = create(device, replacement->bytecode.data(), replacement->bytecode.size(),
-                    linkage, &shader);
-                if (SUCCEEDED(result) && shader) {
-                    NativePbr::TagReplacementShader(shader);
-                    if (NativePbr::MaterialTraceEnabled()) NativePbr::TagOriginalShaderId(shader, id.data());
-                    *output = shader;
-                    Log("NativePBR: replaced a lighting pixel shader.\n");
-                    return result;
+                if (!deferEnbReplacement.load(std::memory_order_relaxed)) {
+                    ID3D11PixelShader* shader = nullptr;
+                    const HRESULT result = create(device, replacement->bytecode.data(), replacement->bytecode.size(),
+                        linkage, &shader);
+                    if (SUCCEEDED(result) && shader) {
+                        NativePbr::TagReplacementShader(shader);
+                        NativePbr::TagOriginalShaderId(shader, id.data());
+                        *output = shader;
+                        return result;
+                    }
+                    if (shader) shader->Release();
+                    Log("NativePBR: replacement failed; using the game's pixel shader.\n");
                 }
-                if (shader) {
-                    shader->Release();
-                }
-                Log("NativePBR: replacement failed; using the game's pixel shader.\n");
+                const HRESULT result = create(device, bytes, length, linkage, output);
+                if (SUCCEEDED(result) && *output) NativePbr::TagOriginalShaderId(*output, id.data());
+                return result;
             }
             if (NativePbr::MaterialTraceEnabled()) {
                 const HRESULT result = create(device, bytes, length, linkage, output);
@@ -388,48 +437,149 @@ namespace
         }
     }
 
-    void InstallHooks()
+    bool InstallHooks()
     {
         ReadReplacements();
         if (replacements.empty()) {
             Log("NativePBR: no compiled replacement shaders found.\n");
-            return;
+            return false;
         }
         auto** slot = FindImport("d3d11.dll", "D3D11CreateDeviceAndSwapChain");
         if (!slot || !*slot) {
             Log("NativePBR: the game has no compatible D3D11 device import.\n");
-            return;
+            return false;
         }
         const auto previous = *slot;
+        const bool enb = DetectEnbFactory(previous);
+        const bool defer = enb && NativePbr::PreserveEnbShaders();
+        deferEnbReplacement.store(defer, std::memory_order_relaxed);
+        if (!defer && routeLamp.load(std::memory_order_relaxed)) NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::needsEnb);
+        if (defer) Log("NativePBR: ENB exports detected; keeping initial shader bytecode and selecting PBR at draw time.\n");
+        else if (enb) Log("NativePBR: ENB exports detected; PreserveEnbShaders=0 retains creation-time replacement.\n");
         originalDeviceFactory.store(reinterpret_cast<DeviceFactory>(previous));
         if (!PatchPointer(slot, previous, reinterpret_cast<void*>(&CreateDeviceAndSwapChain))) {
             originalDeviceFactory.store(nullptr);
             Log("NativePBR: D3D11 device import changed before installation.\n");
-            return;
+            return false;
         }
-        materialHooksReady.store(NativePbr::InstallMaterialHooks(Log, PatchPointer));
-        if (!materialHooksReady.load()) {
+        if (!NativePbr::InstallMaterialHooks(Log, PatchPointer)) {
+            if (!PatchPointer(slot, reinterpret_cast<void*>(&CreateDeviceAndSwapChain), previous)) {
+                Log("NativePBR: D3D11 import was not restored; any remaining wrapper only forwards to the original factory.\n");
+            }
             Log("NativePBR: material hooks unavailable; keeping the game's pixel shaders.\n");
-            return;
+            return false;
         }
+        NativePbr::InitializeTextureReload(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+        NativePbr::InitializeNifMaterialReload();
         NativePbr::ConfigureDynamicProbe(Log, PatchPointer);
+        materialHooksReady.store(true);
         ObserveFileOpens<char>("CreateFileA");
         ObserveFileOpens<wchar_t>("CreateFileW");
-        LogDeviceFactoryOwner(previous);
         Log("NativePBR: attached to the Skyrim device import.\n");
+        return true;
+    }
+
+
+    void ReportLightingInterop()
+    {
+        using namespace NativePbr::LightingInterop;
+        const auto lamp = GetModuleHandleW(L"Lamplighter.dll");
+        if (!lamp) return;
+        const bool terrain = GetModuleHandleW(L"TerrainHelper.dll") != nullptr;
+        const bool cs = GetModuleHandleW(L"CommunityShaders.dll") != nullptr;
+        Version v{};
+        // Public SKSE version descriptor only. Never call a provider export or inspect private buffers.
+        const auto entry = reinterpret_cast<const void*>(GetProcAddress(lamp, "SKSEPlugin_Version"));
+        MEMORY_BASIC_INFORMATION region{};
+        if (entry && VirtualQuery(entry, &region, sizeof(region)) == sizeof(region) &&
+            region.AllocationBase == lamp && region.State == MEM_COMMIT && region.Type == MEM_IMAGE &&
+            !(region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && (region.Protect & 0xeeu)) {
+            const auto address = reinterpret_cast<std::uintptr_t>(entry);
+            const auto base = reinterpret_cast<std::uintptr_t>(region.BaseAddress);
+            const auto offset = address - base;
+            std::uint32_t prefix[2]{};
+            if (address >= base && offset <= region.RegionSize && region.RegionSize - offset >= sizeof(prefix)) {
+                std::memcpy(prefix, entry, sizeof(prefix));
+                v = Decode(prefix[0], prefix[1]);
+            }
+        }
+
+        if (!cs && v.known && v.major == 1 && v.minor == 2 && v.patch == 0 && v.build == 0) {
+            // Prepare stamps independent of the live switch. Off at startup must still allow On later.
+            routeLamp.store(lamp, std::memory_order_relaxed);
+            NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::waiting);
+            Log("NativePBR Route58: exact Lamplighter 1.2.0 contract eligible; runtime menu decides named draws.\n");
+        }
+
+        if (!routeLamp.load(std::memory_order_relaxed)) NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::unsupported);
+        char text[200]{};
+        if (v.known) {
+            std::snprintf(text, sizeof(text),
+                "NativePBR LightInterop: Lamplighter %u.%u.%u (build %u) module present; provider API not verified.\n",
+                v.major, v.minor, v.patch, v.build);
+            Log(text);
+        } else {
+            Log("NativePBR LightInterop: Lamplighter module present, version unknown; provider API not verified.\n");
+        }
+        switch (Classify(true, v, terrain, cs)) {
+        case State::terrainHelperConflict:
+            Log("NativePBR LightInterop: TerrainHelper is loaded; Lamplighter 1.3.0/1.3.1 documents self-disable on this combination. This is not a Lamplighter-active test.\n");
+            break;
+        case State::communityShadersConflict:
+            Log("NativePBR LightInterop: CommunityShaders is loaded; Lamplighter documents this combination as unsupported.\n");
+            break;
+        default:
+            Log("NativePBR LightInterop: no verified external lights imported; existing ENB routing and PBR lighting are unchanged.\n");
+            break;
+        }
     }
 
     void OnSkseMessage(SkseMessage* message)
     {
-        if (message && message->type == postPostLoadMessage) {
-            Log("NativePBR: installing hooks after SKSE plugin initialization.\n");
-            InstallHooks();
+        if (!message || !message->sender || std::strcmp(message->sender, "SKSE") != 0) return;
+        constexpr std::uint32_t preLoadGameMessage = 2, postLoadGameMessage = 3, newGameMessage = 7;
+        if (message->type == preLoadGameMessage || message->type == postLoadGameMessage || message->type == newGameMessage) {
+            NativePbr::RequestDynamicProbeHistoryReset();
+            return;
+        }
+        if (message->type != postPostLoadMessage) return;
+        static std::atomic_bool started;
+        if (started.exchange(true)) return;
+        Log("NativePBR: installing hooks after SKSE plugin initialization.\n");
+        ReportLightingInterop();
+        if (InstallHooks()) {
             NativePbr::RegisterLightingMenu(Log);
+        } else {
+            Log("NativePBR: startup checks failed; lighting menu not registered.\n");
         }
     }
 }
 
-ID3D11PixelShader* NativePbr::ShaderForTechnique(ID3D11Device* device, std::uint32_t technique, bool basic)
+bool NativePbr::HasReplacementTechnique(std::uint32_t technique)
+{
+    return techniques.contains(technique);
+}
+
+bool NativePbr::CanReplaceTechnique(std::uint32_t technique, ID3D11PixelShader* shader)
+{
+    const auto found = techniques.find(technique);
+    return found != techniques.end() &&
+        (!deferEnbReplacement.load(std::memory_order_relaxed) ||
+            OriginalShaderIdMatches(shader, found->second->originalId.data()));
+}
+
+
+bool NativePbr::CanRouteLamplighterMaterial(std::uint32_t technique, ID3D11PixelShader* shader)
+{
+    if (!shader || technique != MaterialRoute57::onlyTechnique || !routeLamp.load(std::memory_order_relaxed) ||
+        !LamplighterMaterialRouteEnabled() || !deferEnbReplacement.load(std::memory_order_relaxed)) return false;
+    UINT size = 1;
+    BYTE stamp = 0;
+    const bool stamped = SUCCEEDED(shader->GetPrivateData(materialRoute57Tag, &size, &stamp)) && size == 1 && stamp == 1;
+    return MaterialRoute57::DrawAllowed(true, true, stamped, technique);
+}
+
+ID3D11PixelShader* NativePbr::ShaderForTechnique(ID3D11Device* device, std::uint32_t technique, ShaderVariant variant)
 {
     const auto found = techniques.find(technique);
     if (found == techniques.end()) return nullptr;
@@ -441,9 +591,10 @@ ID3D11PixelShader* NativePbr::ShaderForTechnique(ID3D11Device* device, std::uint
         cachedDevice = device;
     }
     const auto& replacement = *found->second;
-    const auto& bytecode = basic ? replacement.basicBytecode : replacement.bytecode;
+    const auto& bytecode = variant == ShaderVariant::basic ? replacement.basicBytecode :
+        variant == ShaderVariant::dry ? replacement.dryBytecode : replacement.bytecode;
     if (bytecode.empty()) return nullptr;
-    const auto key = basic ? technique | 0x80000000u : technique;
+    const auto key = technique | (static_cast<std::uint32_t>(variant) << 30);
     auto [entry, inserted] = shaders.try_emplace(key);
     if (inserted) {
         if (SUCCEEDED(device->CreatePixelShader(bytecode.data(), bytecode.size(),
@@ -451,7 +602,9 @@ ID3D11PixelShader* NativePbr::ShaderForTechnique(ID3D11Device* device, std::uint
             TagReplacementShader(entry->second.Get());
             TagOriginalShaderId(entry->second.Get(), replacement.originalId.data());
             char message[128]{};
-            std::snprintf(message, sizeof(message), "NativePBR: prepared %s draw-time shader for technique %08x.\n", basic ? "basic" : "advanced", technique);
+            const char* name = variant == ShaderVariant::basic ? "basic" :
+                variant == ShaderVariant::dry ? "advanced without water film" : "advanced";
+            std::snprintf(message, sizeof(message), "NativePBR: prepared %s draw-time shader for technique %08x.\n", name, technique);
             Log(message);
         }
     }
@@ -463,7 +616,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SkseInterface* skse
     if (!skse || !info) {
         return false;
     }
-    *info = { 1, "NativePBR", 33 };
+    *info = { 1, "NativePBR", 60 };
     return !skse->isEditor && skse->runtimeVersion == supportedRuntime;
 }
 
@@ -473,10 +626,8 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SkseInterface* skse)
         return false;
     }
     InitializeLog();
-    Log("NativePBR 0.33: SKSE plugin loaded.\n");
+    Log("NativePBR 0.60-dev Diagnostics: SKSE plugin loaded.\n");
     NativePbr::InitializeLightingSettings();
-    NativePbr::InitializeTextureReload();
-    NativePbr::InitializeNifMaterialReload();
     if (skse->skseVersion && skse->queryInterface && skse->getPluginHandle) {
         const auto* messaging = static_cast<const SkseMessagingInterface*>(
             skse->queryInterface(messagingInterfaceId));
@@ -485,7 +636,6 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SkseInterface* skse)
             return true;
         }
     }
-    Log("NativePBR: SKSE startup messaging unavailable; installing hooks immediately.\n");
-    InstallHooks();
+    Log("NativePBR: SKSE startup messaging unavailable; hooks and lighting menu stay disabled.\n");
     return true;
 }

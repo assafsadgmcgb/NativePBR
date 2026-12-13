@@ -215,8 +215,9 @@ namespace NativePbr
 
         bool SameMaterial(const NifMaterial& first, const NifMaterial& second)
         {
-            return first.environmentMap == second.environmentMap &&
-                (!first.environmentMap || first.scale == second.scale) && SamePaths(Views(first), second);
+            return first.environmentMap == second.environmentMap && first.hairTint == second.hairTint &&
+                (!first.environmentMap || first.scale == second.scale) && SamePaths(Views(first), second) &&
+                SameTexturePath(first.emissivePath, second.emissivePath);
         }
 
         NifMaterial ReadMaterial(std::span<const Block> blocks, std::uint32_t index)
@@ -230,6 +231,8 @@ namespace NativePbr
             reader.Skip(sizeof(std::uint32_t) + 4 * sizeof(float));  // Shader Flags 2 and UV offset/scale
             const auto textureSet = reader.Number<std::uint32_t>();
             NifMaterial material;
+            // Skyrim SE BS 100 BSLightingShaderProperty shader type, not a path heuristic.
+            material.hairTint = type == 6;
             material.environmentMap = type == 1 && (flags & 0x80) != 0;
             if (type == 1) {
                 // Skip the common BS 100 fields after the texture set reference.
@@ -249,6 +252,7 @@ namespace NativePbr
                 switch (slot) {
                 case 0:
                 case 1: material.paths[slot] = path; break;
+                case 2: material.emissivePath = path; break;
                 case 4:
                 case 5: material.paths[slot - 2] = path; break;
                 }
@@ -256,8 +260,22 @@ namespace NativePbr
             return material;
         }
 
-        std::vector<Shape> ReadShapes(std::span<const char> bytes)
+        struct NifDocument
         {
+            std::vector<Block> blocks;
+            std::vector<std::string_view> strings;
+            std::vector<std::string_view> types;
+            std::size_t countOffset = 0;
+            std::size_t typeTableOffset = 0;
+            std::size_t stringsOffset = 0;
+            std::size_t bodyOffset = 0;
+            std::size_t footerOffset = 0;
+            std::uint32_t groupCount = 0;
+        };
+
+        NifDocument ReadDocument(std::span<const char> bytes)
+        {
+            NifDocument document;
             constexpr std::string_view header = "Gamebryo File Format, Version 20.2.0.7\n";
             Reader reader(bytes);
             const auto text = reader.Take(header.size());
@@ -266,14 +284,18 @@ namespace NativePbr
                 reader.Number<std::uint32_t>() != 12) {
                 throw InvalidNif{};
             }
+            document.countOffset = bytes.size() - reader.Left();
             const auto blockCount = reader.Number<std::uint32_t>();
             if (reader.Number<std::uint32_t>() != 100 || blockCount > reader.Left() / 6) throw InvalidNif{};
             // Author, process script, and export script are length-prefixed bytes in this stream.
             for (int i = 0; i < 3; ++i) reader.Skip(reader.Number<std::uint8_t>());
             const auto typeCount = reader.Number<std::uint16_t>();
-            std::vector<std::string_view> types(typeCount);
+            auto& types = document.types;
+            types.resize(typeCount);
             for (auto& type : types) type = reader.String();
-            std::vector<Block> blocks(blockCount);
+            document.typeTableOffset = bytes.size() - reader.Left();
+            auto& blocks = document.blocks;
+            blocks.resize(blockCount);
             for (auto& block : blocks) {
                 const auto typeIndex = reader.Number<std::uint16_t>();
                 if (typeIndex >= types.size()) throw InvalidNif{};
@@ -281,29 +303,51 @@ namespace NativePbr
             }
             std::vector<std::uint32_t> sizes(blockCount);
             for (auto& size : sizes) size = reader.Number<std::uint32_t>();
+            document.stringsOffset = bytes.size() - reader.Left();
             const auto stringCount = reader.Number<std::uint32_t>();
             reader.Skip(sizeof(std::uint32_t));  // Maximum string length
             if (stringCount > reader.Left() / sizeof(std::uint32_t)) throw InvalidNif{};
-            std::vector<std::string_view> strings(stringCount);
+            auto& strings = document.strings;
+            strings.resize(stringCount);
             for (auto& string : strings) string = reader.String();
             const auto groupCount = reader.Number<std::uint32_t>();
             reader.Skip(std::size_t(groupCount) * sizeof(std::uint32_t));
+            document.groupCount = groupCount;
+            document.bodyOffset = bytes.size() - reader.Left();
             for (std::size_t i = 0; i < blocks.size(); ++i) blocks[i].data = reader.Take(sizes[i]);
+            document.footerOffset = bytes.size() - reader.Left();
             const auto rootCount = reader.Number<std::uint32_t>();
             reader.Skip(std::size_t(rootCount) * sizeof(std::uint32_t));
             if (reader.Left()) throw InvalidNif{};
+            return document;
+        }
 
+        bool IsLightingShape(std::string_view type)
+        {
+            return type == "BSTriShape" || type == "BSSubIndexTriShape" || type == "BSDynamicTriShape";
+        }
+
+        std::size_t ShapePropertyOffset(std::span<const char> data)
+        {
+            Reader reader(data);
+            reader.Skip(sizeof(std::uint32_t));
+            const auto extras = reader.Number<std::uint32_t>();
+            // NiObjectNET controller, NiAVObject fields, bounding sphere and skin reference.
+            reader.Skip(std::size_t(extras) * sizeof(std::uint32_t) + 84);
+            return data.size() - reader.Left();
+        }
+
+        std::vector<Shape> ReadShapes(std::span<const char> bytes)
+        {
+            const auto document = ReadDocument(bytes);
+            const auto& blocks = document.blocks;
+            const auto& strings = document.strings;
             std::vector<Shape> shapes;
             for (std::uint32_t index = 0; index < blocks.size(); ++index) {
                 const auto& block = blocks[index];
-                if (block.type != "BSTriShape" && block.type != "BSSubIndexTriShape" &&
-                    block.type != "BSDynamicTriShape") continue;
-                Reader shape(block.data);
-                const auto nameIndex = shape.Number<std::uint32_t>();
-                const auto extras = shape.Number<std::uint32_t>();
-                // NiObjectNET controller, NiAVObject fields, bounding sphere and skin reference.
-                shape.Skip(std::size_t(extras) * sizeof(std::uint32_t) + 84);
-                const auto property = shape.Number<std::uint32_t>();
+                if (!IsLightingShape(block.type)) continue;
+                const auto nameIndex = Reader(block.data).Number<std::uint32_t>();
+                const auto property = Reader(block.data.subspan(ShapePropertyOffset(block.data))).Number<std::uint32_t>();
                 if (property == noBlock) continue;
                 if (property >= blocks.size()) throw InvalidNif{};
                 if (blocks[property].type != "BSLightingShaderProperty") continue;
@@ -311,11 +355,13 @@ namespace NativePbr
                 const auto name = nameIndex == noBlock ? std::string_view{} : strings[nameIndex];
                 shapes.push_back({std::string(name), index, ReadMaterial(blocks, property), {}});
             }
+            std::unordered_map<std::string_view, std::size_t> nameCounts;
+            nameCounts.reserve(shapes.size());
+            for (const auto& shape : shapes) {
+                if (!shape.name.empty()) ++nameCounts[shape.name];
+            }
             for (auto& shape : shapes) {
-                shape.uniqueName = !shape.name.empty() &&
-                    std::count_if(shapes.begin(), shapes.end(), [&](const Shape& other) {
-                        return other.name == shape.name;
-                    }) == 1;
+                shape.uniqueName = !shape.name.empty() && nameCounts.at(shape.name) == 1;
             }
             return shapes;
         }
@@ -518,6 +564,125 @@ namespace NativePbr
         }
     }
 
+    bool PatchNifMasks(const std::wstring& input, const std::wstring& output,
+        const std::vector<NifMaskOverride>& edits)
+    {
+        if (edits.empty()) return false;
+        const auto stamp = FileInfo(input);
+        if (!stamp) return false;
+        auto bytes = ReadBytes(input, *stamp, maxNifBytes);
+        if (bytes.empty()) return false;
+        const auto append = [](std::vector<char>& data, auto number) {
+            const auto* first = reinterpret_cast<const char*>(&number);
+            data.insert(data.end(), first, first + sizeof(number));
+        };
+        try {
+            const auto document = ReadDocument(bytes);
+            const auto& blocks = document.blocks;
+            if (document.groupCount != 0) return false;
+            std::vector<Block> appended;
+            std::vector<std::vector<char>> storage;
+            storage.reserve(edits.size() * 2);
+            std::set<std::uint32_t> selected;
+            for (const auto& [index, mask] : edits) {
+                if (!selected.insert(index).second || index >= blocks.size() ||
+                    !IsLightingShape(blocks[index].type) || mask.empty() || mask.size() > 1024)
+                    return false;
+                const auto shapeData = blocks[index].data;
+                const auto propertyOffset = ShapePropertyOffset(shapeData);
+                const auto property = Reader(shapeData.subspan(propertyOffset)).Number<std::uint32_t>();
+                if (property >= blocks.size() || blocks[property].type != "BSLightingShaderProperty" ||
+                    !ReadMaterial(blocks, property).environmentMap) return false;
+                const auto propertyData = blocks[property].data;
+                Reader lighting(propertyData);
+                lighting.Skip(8);
+                const auto extras = lighting.Number<std::uint32_t>();
+                lighting.Skip(std::size_t(extras) * 4);
+                // A linked controller may target the original shader property.
+                if (lighting.Number<std::uint32_t>() != noBlock) return false;
+                lighting.Skip(24);
+                const auto setOffset = propertyData.size() - lighting.Left();
+                const auto set = lighting.Number<std::uint32_t>();
+                if (set >= blocks.size() || blocks[set].type != "BSShaderTextureSet") return false;
+
+                // Clone both blocks so another shape sharing either one keeps its slots.
+                const auto newSet = static_cast<std::uint32_t>(blocks.size() + appended.size());
+                Reader textures(blocks[set].data);
+                const auto count = textures.Number<std::uint32_t>();
+                if (count < 6 || count > textures.Left() / 4) return false;
+                auto& setBytes = storage.emplace_back();
+                append(setBytes, count);
+                for (std::uint32_t slot = 0; slot < count; ++slot) {
+                    const auto previous = textures.String();
+                    const auto value = slot == 5 ? std::string_view(mask) : previous;
+                    append(setBytes, static_cast<std::uint32_t>(value.size()));
+                    setBytes.insert(setBytes.end(), value.begin(), value.end());
+                }
+                if (textures.Left()) return false;
+                appended.push_back({blocks[set].type, setBytes});
+                auto& propertyBytes = storage.emplace_back(propertyData.begin(), propertyData.end());
+                std::memcpy(propertyBytes.data() + setOffset, &newSet, sizeof(newSet));
+                const auto newProperty = newSet + 1;
+                appended.push_back({blocks[property].type, propertyBytes});
+                const auto shapeOffset = shapeData.data() - bytes.data();
+                std::memcpy(bytes.data() + shapeOffset + propertyOffset, &newProperty, sizeof(newProperty));
+            }
+            std::vector<char> rebuilt(bytes.begin(), bytes.begin() + document.countOffset);
+            const auto copy = [&](std::size_t first, std::size_t last) {
+                rebuilt.insert(rebuilt.end(), bytes.begin() + first, bytes.begin() + last);
+            };
+            append(rebuilt, static_cast<std::uint32_t>(blocks.size() + appended.size()));
+            copy(document.countOffset + 4, document.typeTableOffset + 2 * blocks.size());
+            for (const auto& block : appended) {
+                const auto type = std::find(document.types.begin(), document.types.end(), block.type);
+                append(rebuilt, static_cast<std::uint16_t>(type - document.types.begin()));
+            }
+            copy(document.typeTableOffset + 2 * blocks.size(), document.stringsOffset);
+            for (const auto& block : appended) append(rebuilt, static_cast<std::uint32_t>(block.data.size()));
+            copy(document.stringsOffset, document.footerOffset);
+            for (const auto& block : appended) rebuilt.insert(rebuilt.end(), block.data.begin(), block.data.end());
+            copy(document.footerOffset, bytes.size());
+            const auto validated = ReadShapes(rebuilt);
+            for (const auto& [index, mask] : edits) {
+                if (std::none_of(validated.begin(), validated.end(), [&](const Shape& shape) {
+                    return shape.blockIndex == index && shape.current.paths[3] == mask;
+                })) return false;
+            }
+
+            const auto file = CreateFileW(output.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            DWORD written = 0;
+            const bool ok = rebuilt.size() <= maxNifBytes &&
+                WriteFile(file, rebuilt.data(), static_cast<DWORD>(rebuilt.size()), &written, nullptr) &&
+                written == rebuilt.size();
+            CloseHandle(file);
+            if (!ok) DeleteFileW(output.c_str());
+            return ok;
+        } catch (const InvalidNif&) {
+            return false;
+        }
+    }
+
+    std::optional<std::vector<InspectedNifMaterial>> InspectNifMaterials(const std::wstring& path)
+    {
+        const auto stamp = FileInfo(path);
+        if (!stamp) return std::nullopt;
+        const auto bytes = ReadBytes(path, *stamp, maxNifBytes);
+        if (bytes.empty()) return std::nullopt;
+
+        try {
+            auto shapes = ReadShapes(bytes);
+            std::vector<InspectedNifMaterial> result;
+            result.reserve(shapes.size());
+            for (auto& shape : shapes)
+                result.push_back({std::move(shape.name), shape.blockIndex, std::move(shape.current)});
+            return result;
+        } catch (const InvalidNif&) {
+            return std::nullopt;
+        }
+    }
+
     bool HasNifMaterialOverrides() { return hasOverrides.load(std::memory_order_acquire); }
 
     bool SameTexturePath(std::string_view first, std::string_view second)
@@ -559,7 +724,7 @@ namespace NativePbr
     }
 
     const NifMaterial* FindReloadedNifMaterial(
-        const std::array<std::string_view, 4>& livePaths, float liveScale)
+        const std::array<std::string_view, 4>& livePaths, float liveScale, std::string_view liveEmissivePath)
     {
         thread_local std::shared_ptr<const Overrides> snapshot;
         snapshot = published.load(std::memory_order_acquire);
@@ -570,7 +735,8 @@ namespace NativePbr
         const auto [begin, end] = snapshot->equal_range(livePaths[0]);
         for (auto it = begin; it != end; ++it) {
             const auto& candidate = it->second;
-            if (!SamePaths(livePaths, candidate.original)) continue;
+            if (!SamePaths(livePaths, candidate.original) ||
+                !SameTexturePath(liveEmissivePath, candidate.original.emissivePath)) continue;
             const bool exact = std::fabs(candidate.original.scale - liveScale) < 0.0001f;
             if (exactScale && !exact) continue;
             if (!match || (exact && !exactScale)) {
@@ -581,7 +747,9 @@ namespace NativePbr
                 ambiguous = true;
             }
         }
-        if (!match || ambiguous || SameMaterial(match->original, match->current)) return nullptr;
+        // A disk edit cannot change the live game's material class. A matching HairTint
+        // edit suppresses any Envmap override until the game reloads the actual shape.
+        if (!match || ambiguous || match->current.hairTint || SameMaterial(match->original, match->current)) return nullptr;
         return &match->current;
     }
 }

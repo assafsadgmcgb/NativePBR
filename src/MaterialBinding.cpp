@@ -4,6 +4,8 @@
 #include <wrl/client.h>
 
 #include "MaterialBinding.h"
+#include "RouteTrace60.h"
+#include "BrdfLutData.h"
 #include "DiffuseIrradiance.h"
 #include "DynamicProbe.h"
 #include "LightingSettings.h"
@@ -11,10 +13,12 @@
 #include "TextureReload.h"
 
 #include <algorithm>
+#include <cstring>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,12 +31,18 @@ namespace NativePbr
         using Microsoft::WRL::ComPtr;
         constexpr UINT layoutSlot = 122;
         constexpr UINT irradianceSlot = layoutSlot - 1;
-        constexpr std::array<UINT, 9> textureSlots{123, 124, 125, 126, 120, 119, 118, 117, 116};
+        constexpr std::array<UINT, 18> textureSlots{123, 124, 125, 126, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 107, 108, 109, 110};
+        constexpr UINT firstRoomReflectionIndex = 14;
         constexpr UINT dynamicProbeIndex = 4;
         constexpr UINT rainClockIndex = 5;
         constexpr UINT fuzzTextureIndex = 6;
         constexpr UINT coatColorIndex = 7;
         constexpr UINT coatNormalIndex = 8;
+        constexpr UINT emissiveIndex = 9;
+        constexpr UINT brdfLutIndex = 10;
+        constexpr UINT bentNormalIndex = 11;
+        constexpr UINT skyIndex = 12;
+        constexpr UINT probeDistanceIndex = 13;
         constexpr UINT irradianceIndex = static_cast<UINT>(textureSlots.size());
         constexpr GUID liveCopyTag{0xc8e8bc90, 0xe401, 0x4a22, {0xa3,0x62,0x4a,0x13,0x0d,0x76,0x6c,0xf9}};
         constexpr std::uint32_t layoutMagic = 0x4E504252;
@@ -44,15 +54,20 @@ namespace NativePbr
             encodeSceneColor = 256, useSceneEnvironment = 512, liveLighting = 1024,
             legacyEnvironment = 2048, diffuseProbe = 4096, legacyDiffuseProbe = 8192,
             dynamicProbe = 16384, surfaceLayers = 32768, lightingExtension = 65536, advancedLayers = 131072, fuzzTexture = 262144, heightMask = 524288,
-            coatExtension = 1048576, coatColorTexture = 2097152, coatNormalTexture = 4194304, probeTransition = 8388608
+            coatExtension = 1048576, coatColorTexture = 2097152, coatNormalTexture = 4194304, probeTransition = 8388608, emissiveTexture = 16777216,
+            separateVertexOcclusion = 33554432, integratedDfg = 1u << 30, extendedSurface = 1u << 31
         };
         constexpr GUID shaderTag{0x6e288145, 0xbb86, 0x4e96, {0x97,0x29,0x93,0xc2,0xf1,0x5c,0x91,0x74}};
         constexpr GUID shaderIdTag{0x732e9c79, 0x102d, 0x4c20, {0xb3,0x4e,0xb5,0x38,0x42,0x11,0x90,0xb1}};
+        constexpr unsigned debugViewShift = 26;
+        constexpr GUID srgbViewTag{0xd02148bb, 0x0af5, 0x480c, {0xb4,0x5c,0x8c,0x50,0x10,0x48,0x7e,0x67}};
         constexpr GUID linearViewTag{0x8cabbad4, 0x6afc, 0x46d4, {0xbb,0x17,0x32,0x77,0xb7,0x68,0xe5,0x9a}};
 
         // Skyrim SE 1.5.97. Address Library IDs 305261, 304555, 524907, 524773.
         constexpr std::uintptr_t lightingTableRva = 0x1864de8;
         constexpr std::uintptr_t envmapMaterialTableRva = 0x185dc40;
+        // Address Library ID 304562; verified against SkyrimSE 1.5.97 MSVC RTTI.
+        constexpr std::uintptr_t hairTintMaterialTableRva = 0x185df88;
         constexpr std::uintptr_t rendererRva = 0x3028490;
         constexpr std::uintptr_t shadowStateRva = 0x3027eb0;
         constexpr std::uintptr_t setupMaterialRva = 0x12f2020;
@@ -85,6 +100,7 @@ namespace NativePbr
         std::atomic_bool reportedRmaos;
         std::atomic_bool reportedViewFailure;
         char traceMaterial[512]{};
+        bool traceLightBindings{};
 
         using ShaderView = ComPtr<ID3D11ShaderResourceView>;
         using ShaderViews = std::array<ShaderView, textureSlots.size() + 1>;
@@ -115,6 +131,8 @@ namespace NativePbr
         {
             ComPtr<ID3D11Device> device;
             ComPtr<ID3D11DeviceContext> deviceContext;
+            ShaderView brdfLut;
+            bool brdfLutAttempted = false;
             std::array<Configuration, 24> configurations;
             std::size_t nextConfiguration = 0;
             Configuration* lastConfiguration = nullptr;
@@ -126,6 +144,7 @@ namespace NativePbr
             std::array<ShaderView, resourceSlotCount> previousResources;
             std::array<ShaderView, resourceSlotCount> installedResources;
             ComPtr<ID3D11PixelShader> previousShader;
+            bool lamplighterRoute{};
             ID3D11PixelShader* installedShader = nullptr;
         };
 
@@ -192,6 +211,36 @@ namespace NativePbr
             }
         }
 
+        // Prefer decoding before filtering when the resource exposes a compatible view.
+        // Cache unsuccessful attempts instead of copying an entire typed texture.
+        ShaderView SrgbColorView(ID3D11Device* device, ID3D11ShaderResourceView* source)
+        {
+            auto desc = ViewDescription(source);
+            if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || !NeedsSrgbDecode(desc.Format)) return {};
+            ShaderView view;
+            UINT size = sizeof(ID3D11ShaderResourceView*);
+            if (SUCCEEDED(source->GetPrivateData(srgbViewTag, &size, view.GetAddressOf()))) return view;
+            switch (desc.Format) {
+            case DXGI_FORMAT_R8G8B8A8_UNORM: desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; break;
+            case DXGI_FORMAT_B8G8R8A8_UNORM: desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; break;
+            case DXGI_FORMAT_B8G8R8X8_UNORM: desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB; break;
+            case DXGI_FORMAT_BC1_UNORM: desc.Format = DXGI_FORMAT_BC1_UNORM_SRGB; break;
+            case DXGI_FORMAT_BC2_UNORM: desc.Format = DXGI_FORMAT_BC2_UNORM_SRGB; break;
+            case DXGI_FORMAT_BC3_UNORM: desc.Format = DXGI_FORMAT_BC3_UNORM_SRGB; break;
+            case DXGI_FORMAT_BC7_UNORM: desc.Format = DXGI_FORMAT_BC7_UNORM_SRGB; break;
+            default: return {};
+            }
+            ComPtr<ID3D11Resource> resource;
+            source->GetResource(&resource);
+            if (resource && SUCCEEDED(device->CreateShaderResourceView(resource.Get(), &desc, &view)) && view) {
+                source->SetPrivateDataInterface(srgbViewTag, view.Get());
+            } else {
+                void* unavailable = nullptr;
+                source->SetPrivateData(srgbViewTag, sizeof(unavailable), &unavailable);
+            }
+            return view;
+        }
+
         bool IsHdrEnvironment(DXGI_FORMAT format)
         {
             switch (format) {
@@ -206,6 +255,52 @@ namespace NativePbr
                 return false;
             }
         }
+
+        // Consecutive draws in one cell use the same four slots. Revalidate
+        // periodically so a changed or newly mounted DDS is still picked up.
+        ComPtr<ID3D11ShaderResourceView> ResolveRoomMap(ID3D11Device* device, UINT slot, std::string_view path, UINT* lastMip = nullptr)
+        {
+            struct Entry {
+                ComPtr<ID3D11Device> device;
+                std::string path;
+                ComPtr<ID3D11ShaderResourceView> view;
+                ULONGLONG checked{};
+                UINT lastMip{};
+            };
+            thread_local std::array<Entry, 4> entries;
+            auto& entry = entries[slot];
+            const auto now = GetTickCount64();
+            if (entry.device.Get() == device && now - entry.checked < 16 && entry.path == path) {
+                if (lastMip) *lastMip = entry.lastMip;
+                return entry.view;
+            }
+            bool mounted = false;
+            auto view = ReloadTexture(device, path, DXGI_FORMAT_UNKNOWN, TextureColorSpace::linear, true, true, &mounted,
+                MissingTexturePolicy::useFallback);
+            const auto desc = ViewDescription(view.Get());
+            UINT levels = 0;
+            if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE && IsHdrEnvironment(desc.Format)) {
+                levels = desc.TextureCube.MipLevels;
+                if (levels == UINT(-1)) {
+                    ComPtr<ID3D11Resource> resource;
+                    ComPtr<ID3D11Texture2D> texture;
+                    view->GetResource(&resource);
+                    D3D11_TEXTURE2D_DESC actual{};
+                    if (resource && SUCCEEDED(resource.As(&texture))) texture->GetDesc(&actual);
+                    levels = actual.MipLevels > desc.TextureCube.MostDetailedMip ?
+                        actual.MipLevels - desc.TextureCube.MostDetailedMip : 0u;
+                }
+            }
+            if (levels < 2 || levels > 32) view.Reset();
+            entry.device = device;
+            entry.path.assign(path);
+            entry.view = view;
+            entry.lastMip = view ? levels - 1u : 0u;
+            if (lastMip) *lastMip = entry.lastMip;
+            entry.checked = now;
+            return view;
+        }
+
 
         ComPtr<ID3D11ShaderResourceView> LinearMask(ID3D11Device* device, ID3D11DeviceContext* context,
             ID3D11ShaderResourceView* source, D3D11_SHADER_RESOURCE_VIEW_DESC desc)
@@ -283,6 +378,20 @@ namespace NativePbr
             return binding.rainClockView;
         }
 
+        ID3D11ShaderResourceView* BrdfLutView(ID3D11Device* device)
+        {
+            if (binding.brdfLutAttempted) return binding.brdfLut.Get();
+            binding.brdfLutAttempted = true;
+            static_assert(std::size(brdfLutPixels) == brdfLutSize * brdfLutSize);
+            const D3D11_TEXTURE2D_DESC desc{brdfLutSize, brdfLutSize, 1, 1, DXGI_FORMAT_R16G16_FLOAT,
+                {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+            const D3D11_SUBRESOURCE_DATA texels{brdfLutPixels, brdfLutSize * sizeof(std::uint32_t), 0};
+            ComPtr<ID3D11Texture2D> texture;
+            if (SUCCEEDED(device->CreateTexture2D(&desc, &texels, &texture)))
+                device->CreateShaderResourceView(texture.Get(), nullptr, &binding.brdfLut);
+            return binding.brdfLut.Get();
+        }
+
         ID3D11Device* DeviceForContext(ID3D11DeviceContext* context)
         {
             if (binding.deviceContext.Get() != context) {
@@ -293,6 +402,8 @@ namespace NativePbr
                     binding.configurations = {};
                     binding.nextConfiguration = 0;
                     binding.lastConfiguration = nullptr;
+                    binding.brdfLut.Reset();
+                    binding.brdfLutAttempted = false;
                     binding.rainClockBuffer.Reset();
                     binding.rainClockView.Reset();
                     binding.device = std::move(device);
@@ -303,10 +414,14 @@ namespace NativePbr
         }
 
         bool BindMaterialState(ID3D11DeviceContext* context, ID3D11Device* device,
-            MaterialState state, ShaderViews views, LightingValues lighting)
+            MaterialState state, ShaderViews& views, LightingValues lighting)
         {
             RestoreNamedMask();
             if (state[1] != 0) {
+                if (!MaterialPreviewBypassed()) {
+                    views[brdfLutIndex] = BrdfLutView(device);
+                    if (views[brdfLutIndex]) state[2] |= integratedDfg;
+                }
                 if ((state[2] & dynamicProbe) == 0) lighting[31] = 0.f;
                 if (lighting[11] > 0.f || lighting[28] > 0.f) {
                     views[rainClockIndex] = RainClockView(context, device);
@@ -343,18 +458,14 @@ namespace NativePbr
             if (!configuration) {
                 configuration = &binding.configurations[binding.nextConfiguration];
                 D3D11_BUFFER_DESC desc{};
-                const std::array data{state, std::bit_cast<MaterialState>(std::array{
-                    lighting[0], lighting[1], lighting[2], lighting[3]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[4], lighting[5], lighting[6], lighting[7]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[8], 1.f - lighting[9], lighting[10], lighting[11]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[12], lighting[13], lighting[14], lighting[15]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[16], lighting[17], lighting[18], lighting[19]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[20], lighting[21], lighting[22], lighting[23]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[24], lighting[25], lighting[26], lighting[27]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[28], lighting[29], lighting[30], lighting[31]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[32], lighting[33], lighting[34], lighting[35]}),
-                    std::bit_cast<MaterialState>(std::array{lighting[36], 0.f, 0.f, 0.f})};
+                std::array<MaterialState, 1 + std::tuple_size_v<LightingValues> / 4> data{};
+                data[0] = state;
+                // Only the vertex AO control uses an inverted shader representation.
+                auto shaderLighting = lighting;
+                shaderLighting[9] = 1.f - shaderLighting[9];
+                std::memcpy(data.data() + 1, shaderLighting.data(), sizeof(shaderLighting));
                 desc.ByteWidth = static_cast<UINT>(sizeof(data));
+
                 desc.Usage = D3D11_USAGE_IMMUTABLE;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 const D3D11_SUBRESOURCE_DATA initial{data.data(), 0, 0};
@@ -383,16 +494,44 @@ namespace NativePbr
             for (UINT index = 0; index < textureSlots.size(); ++index) {
                 install(textureSlots[index], views[index].Get());
             }
-            ForEachSlotRange(binding.resourceSlots, [&](UINT first, UINT count) {
+            const unsigned requestedSlots = std::exchange(binding.resourceSlots, 0u);
+            ForEachSlotRange(requestedSlots, [&](UINT first, UINT count) {
                 ResourceSlots previous, installed;
                 context->PSGetShaderResources(firstResourceSlot + first, count, previous.data());
+                unsigned changed = 0;
                 for (UINT offset = 0; offset < count; ++offset) {
-                    binding.previousResources[first + offset].Attach(previous[offset]);
-                    installed[offset] = binding.installedResources[first + offset].Get();
+                    const UINT index = first + offset;
+                    auto& desired = binding.installedResources[index];
+                    installed[offset] = desired.Get();
+                    if (previous[offset] == installed[offset]) {
+                        // PSGet adds a reference even when the requested view is already bound.
+                        // We did not change this slot, so we must not claim it or restore it.
+                        previous[offset]->Release();
+                        desired.Reset();
+                    } else {
+                        binding.previousResources[index].Attach(previous[offset]);
+                        changed |= 1u << offset;
+                    }
                 }
-                context->PSSetShaderResources(firstResourceSlot + first, count, installed.data());
+                binding.resourceSlots |= changed << first;
+                if (changed == ((1u << count) - 1u)) {
+                    context->PSSetShaderResources(firstResourceSlot + first, count, installed.data());
+                } else {
+                    ForEachSlotRange(changed, [&](UINT subFirst, UINT subCount) {
+                        context->PSSetShaderResources(firstResourceSlot + first + subFirst,
+                            subCount, installed.data() + subFirst);
+                    });
+                }
             });
             return true;
+        }
+
+        bool WantsRoomCubemapBindings(const LightingValues& lighting)
+        {
+            // Only bypass exact CPU-visible gates of ShadeSkyrimPbr::useReflection.
+            // Do not infer the shader's inherited EnvmapData or MaterialData.
+            return lighting[63] > 0.f && lighting[1] > 0.f &&
+                !(lighting[39] > 0.f && lighting[39] <= 1.f);
         }
 
         const void* ActiveShaderRecord()
@@ -405,6 +544,9 @@ namespace NativePbr
             ID3D11ShaderResourceView* updated)
         {
             if (!original || !updated) return false;
+            // Passing the same view (and therefore resource) to CopyResource is
+            // invalid, and storing it as its own private-data interface leaks it.
+            if (original == updated) return true;
             ShaderView last;
             UINT size = sizeof(ID3D11ShaderResourceView*);
             if (SUCCEEDED(original->GetPrivateData(liveCopyTag, &size, last.GetAddressOf())) &&
@@ -413,8 +555,10 @@ namespace NativePbr
             original->GetResource(&destinationResource);
             updated->GetResource(&sourceResource);
             ComPtr<ID3D11Texture2D> destination, source;
-            if (!destinationResource || !sourceResource ||
-                FAILED(destinationResource.As(&destination)) || FAILED(sourceResource.As(&source))) return false;
+            if (!destinationResource || !sourceResource) return false;
+            // Distinct linear/sRGB views may alias exactly the same texture.
+            if (destinationResource.Get() == sourceResource.Get()) return true;
+            if (FAILED(destinationResource.As(&destination)) || FAILED(sourceResource.As(&source))) return false;
             D3D11_TEXTURE2D_DESC a{}, b{};
             destination->GetDesc(&a);
             source->GetDesc(&b);
@@ -435,6 +579,57 @@ namespace NativePbr
             return shader && SUCCEEDED(shader->GetPrivateData(shaderTag, &size, &magic)) && magic == layoutMagic;
         }
 
+
+        // Diagnostic only: inspect the API-visible draw bindings, never read provider memory or bind anything.
+        // A non-null slot is not evidence of a compatible payload, of ownership, or of an extra light.
+        void TraceExternalLightingBindings(const void* material, std::string_view mask, ID3D11DeviceContext* context,
+            bool named, bool recordMatches, bool replacement)
+        {
+            if (!traceLightBindings || !traceMaterial[0] || mask.find(traceMaterial) == std::string_view::npos) return;
+            static thread_local std::array<std::array<std::size_t, 4>, 64> seen{};
+            static thread_local std::size_t used{};
+            if (used == seen.size()) return;
+            const auto identity = std::hash<std::string_view>{}(mask);
+            const auto materialId = reinterpret_cast<std::size_t>(material);
+            using Key = std::array<std::size_t,3>;
+            static thread_local Trace60::Throttle<Key,64> throttle;
+            const std::size_t decision = (named ? 4u : 0u) | (recordMatches ? 2u : 0u) | (replacement ? 1u : 0u);
+            if (!throttle.Allow({identity, materialId, decision}, GetTickCount64(), 250)) return;
+            ComPtr<ID3D11Buffer> cb2, cb13;
+            context->PSGetConstantBuffers(2, 1, cb2.GetAddressOf());
+            context->PSGetConstantBuffers(13, 1, cb13.GetAddressOf());
+            const auto size = [](ID3D11Buffer* buffer) {
+                D3D11_BUFFER_DESC desc{};
+                if (buffer) buffer->GetDesc(&desc);
+                return desc.ByteWidth;
+            };
+            std::array<ID3D11ShaderResourceView*, 4> borrowed{};
+            context->PSGetShaderResources(33, static_cast<UINT>(borrowed.size()), borrowed.data());
+            std::array<unsigned, 4> dims{};
+            for (std::size_t i = 0; i < borrowed.size(); ++i) {
+                ComPtr<ID3D11ShaderResourceView> view;
+                view.Attach(borrowed[i]); // releases the reference returned by PSGetShaderResources
+                D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+                if (view) view->GetDesc(&desc);
+                dims[i] = static_cast<unsigned>(desc.ViewDimension);
+            }
+            const auto bytes2 = size(cb2.Get()), bytes13 = size(cb13.Get());
+            const auto shape = (static_cast<std::size_t>(dims[0]) << 24) | (static_cast<std::size_t>(dims[1]) << 16) |
+                (static_cast<std::size_t>(dims[2]) << 8) | static_cast<std::size_t>(dims[3]);
+            const std::array<std::size_t, 4> key{identity, materialId,
+                (static_cast<std::size_t>(bytes2) << 32) | bytes13,
+                (shape << 3) | (named ? 4u : 0u) | (recordMatches ? 2u : 0u) | (replacement ? 1u : 0u)};
+            if (std::find(seen.begin(), seen.begin() + used, key) != seen.begin() + used) return;
+            seen[used++] = key;
+            char text[1152]{};
+            std::snprintf(text, sizeof(text),
+                "LightBridge55: mask=%.*s named=%u record=%u replacement=%u b2-bytes=%u b13-bytes=%u t33-36-dim=%u,%u,%u,%u\n",
+                static_cast<int>(std::min<std::size_t>(mask.size(), 840)), mask.data(),
+                named ? 1u : 0u, recordMatches ? 1u : 0u, replacement ? 1u : 0u,
+                bytes2, bytes13, dims[0], dims[1], dims[2], dims[3]);
+            logMessage(text);
+        }
+
         void TraceMaterial(const char* name, ID3D11PixelShader* shader, bool replacement)
         {
             if (!traceMaterial[0] || std::string_view(name).find(traceMaterial) == std::string_view::npos) return;
@@ -451,7 +646,7 @@ namespace NativePbr
                 }
             }
             thread_local std::unordered_set<std::string> reported;
-            if (!reported.insert(std::string(name) + "|" + identifier).second) return;
+            if (!reported.insert(std::string(name) + "|" + identifier + (replacement ? "|1" : "|0")).second) return;
             char message[720]{};
             std::snprintf(message, sizeof(message), "NativePBR trace: mask=%s shader=%s replacement=%s\n",
                 name, identifier.c_str(), replacement ? "yes" : "no");
@@ -488,7 +683,18 @@ namespace NativePbr
         {
             RestoreNamedMask();
             originalSetup(shader, material);
-            if (!material || Field<std::uintptr_t>(material, 0) != gameBase + envmapMaterialTableRva) return;
+            if (!material) return;
+            const auto materialTable = Field<std::uintptr_t>(material, 0);
+            if (materialTable == gameBase + hairTintMaterialTableRva) {
+                // HairTint is a distinct native technique. Never bind Envmap/PBR resources
+                // or substitute a shader for it; this also preserves an installed ENB pass.
+                const auto texture = Field<const void*>(material, diffuseTextureOffset);
+                const auto name = texture ? Field<const char*>(texture, textureNameOffset) : nullptr;
+                ObserveMaterialDiagnostic({}, name ? name : "", {}, 0, "毛发染色（Hair Tint）：保留原渲染",
+                    0.f, 0.f, "不替换着色器或贴图");
+                return;
+            }
+            if (materialTable != gameBase + envmapMaterialTableRva) return;
             constexpr std::array offsets{diffuseTextureOffset, normalTextureOffset,
                 environmentTextureOffset, environmentMaskOffset};
             std::array<ID3D11ShaderResourceView*, 4> originalViews{};
@@ -502,29 +708,32 @@ namespace NativePbr
             auto layout = MaskLayoutFromPath(paths[3]);
             const float originalScale = Field<float>(material, environmentScaleOffset);
             auto sourcePaths = paths;
+            const auto textureSetPath = [material](unsigned slot) -> std::string_view {
+                const auto set = Field<const void*>(material, 0x78);
+                if (!set) return {};
+                using GetPath = const char* (*)(const void*, unsigned);
+                const auto getPath = Field<GetPath*>(set, 0)[0x25];
+                const char* name = getPath(set, slot);
+                return name ? name : "";
+            };
             const NifMaterial* edited = nullptr;
             if (HasNifMaterialOverrides()) {
-                edited = FindReloadedNifMaterial(paths, originalScale);
-                if (!edited) {
+                const auto liveEmissivePath = textureSetPath(2);
+                edited = FindReloadedNifMaterial(paths, originalScale, liveEmissivePath);
+                if (!edited && Field<const void*>(material, 0x78)) {
                     // The engine can bind a default resource for an empty NIF slot.
-                    // Read the material's texture-set paths before comparing edits.
-                    const auto set = Field<const void*>(material, 0x78);
-                    if (set) {
-                        using GetPath = const char* (*)(const void*, unsigned);
-                        const auto getPath = Field<GetPath*>(set, 0)[0x25];
-                        constexpr unsigned slots[]{0, 1, 4, 5};
-                        for (unsigned i = 0; i < 4; ++i) {
-                            const char* name = getPath(set, slots[i]);
-                            sourcePaths[i] = name ? name : "";
-                        }
-                        edited = FindReloadedNifMaterial(sourcePaths, originalScale);
-                    }
+                    constexpr std::array slots{0u, 1u, 4u, 5u};
+                    for (std::size_t i = 0; i < slots.size(); ++i)
+                        sourcePaths[i] = textureSetPath(slots[i]);
+                    edited = FindReloadedNifMaterial(sourcePaths, originalScale, liveEmissivePath);
                 }
             }
             LightingValues lighting{};
             const bool tuningOnly = layout == MaskLayout::none && !edited;
             if (tuningOnly) {
                 lighting = GetLightingValues({});
+                ObserveMaterialDiagnostic(paths[3], paths[0], paths[2], 0, "普通环境材质", originalScale, 0.f,
+                    paths[3].empty() ? "缺少环境遮罩" : "遮罩未使用 NativePBR 命名");
                 if (!HasLightingAdjustment(lighting, false)) return;
             }
             const auto record = ActiveShaderRecord();
@@ -536,47 +745,61 @@ namespace NativePbr
             ComPtr<ID3D11PixelShader> previousShader;
             const bool ours = ShaderIsOurs(activeShader);
             if (tuningOnly && !ours) return;
+            if (activeShader) context->PSGetShader(&previousShader, nullptr, nullptr);
+            const bool matchesBinding = activeShader && previousShader.Get() == activeShader;
             auto* device = DeviceForContext(context);
             if (!device) return;
             if (tuningOnly) {
-                BindMaterialState(context, device, {layoutMagic, 0, 0, 0}, {}, lighting);
+                ShaderViews views{};
+                if (matchesBinding) BindMaterialState(context, device, {layoutMagic, 0, 0, 0}, views, lighting);
                 return;
             }
-            if (activeShader && !ours) {
-                context->PSGetShader(&previousShader, nullptr, nullptr);
-                if (previousShader.Get() == activeShader) {
-                    drawShader = ShaderForTechnique(device, Field<std::uint32_t>(record, 0));
-                }
-            }
-            const bool replacement = drawShader || ours;
+            const auto technique = record ? Field<std::uint32_t>(record, 0) : 0;
+            const bool namedCandidate = layout != MaskLayout::none ||
+                (edited && edited->environmentMap && MaskLayoutFromPath(edited->paths[3]) != MaskLayout::none);
+            const bool nativeApproval = matchesBinding && (ours || (namedCandidate && CanReplaceTechnique(technique, activeShader)));
+            const bool lamplighterRoute = !nativeApproval && namedCandidate && matchesBinding &&
+                CanRouteLamplighterMaterial(technique, activeShader);
+            const bool replacement = nativeApproval || lamplighterRoute;
             if (MaterialTraceEnabled() && !paths[3].empty()) {
-                TraceMaterial(paths[3].data(), drawShader ? drawShader : activeShader, replacement);
+                TraceMaterial(paths[3].data(), previousShader.Get(), replacement);
+                TraceExternalLightingBindings(material, paths[3], context, namedCandidate, matchesBinding, replacement);
             }
 
             constexpr std::array<std::uint32_t, 4> textureFlags{liveDiffuse, liveNormal, liveEnvironment, liveMask};
             ShaderViews views{};
             std::uint32_t flags = 0;
+            auto diffusePath = paths[0];
             auto environmentPath = paths[2];
             auto maskPath = paths[3];
             for (std::size_t index = 0; index < offsets.size(); ++index) {
                 const bool changedPath = replacement && edited && !SameTexturePath(edited->paths[index], sourcePaths[index]);
                 const std::string_view selected = changedPath ? std::string_view(edited->paths[index]) : paths[index];
-                const bool dataTexture = replacement &&
-                    (index == 1 || (index == 3 && MaskLayoutFromPath(selected) != MaskLayout::none));
                 if (selected.empty()) continue;
+                const auto selectedLayout = index == 3 && changedPath ? MaskLayoutFromPath(selected) : layout;
+                const bool dataTexture = replacement &&
+                    (index == 1 || (index == 3 && selectedLayout != MaskLayout::none));
                 views[index] = ReloadTexture(device, selected, ViewDescription(originalViews[index]).Format,
                     dataTexture ? TextureColorSpace::linear : TextureColorSpace::preserve, index == 2, changedPath);
                 if (views[index]) {
                     if (!replacement && !RefreshExistingTexture(context, originalViews[index], views[index].Get())) continue;
                     flags |= textureFlags[index];
+                    if (index == 0) diffusePath = selected;
                     if (index == 2) environmentPath = selected;
                     if (index == 3) {
-                        layout = MaskLayoutFromPath(selected);
+                        layout = selectedLayout;
                         maskPath = selected;
                     }
                 }
             }
             if (!replacement) {
+                ObserveMaterialDiagnostic(maskPath, diffusePath, environmentPath,
+                    technique, "沿用游戏着色器", originalScale, 0.f,
+                    !activeShader ? "未取得当前 Lighting 像素着色器" :
+                    !matchesBinding ? "D3D11 已绑定其他像素着色器" :
+                    !namedCandidate ? "遮罩未使用 NativePBR 命名" :
+                    !HasReplacementTechnique(technique) ? "当前 Lighting 技法无已验证的替换着色器" :
+                    "原始着色器 ID 与已验证变体不匹配");
                 if (flags) {
                     TraceMaterialState(material, paths[3].empty() ? paths[0] : paths[3],
                         {layoutMagic, 0, flags, std::bit_cast<std::uint32_t>(originalScale)}, views);
@@ -584,6 +807,9 @@ namespace NativePbr
                 return;
             }
             float scale = originalScale;
+            const char* reflectionStatus = "";
+            const char* emissionStatus = "";
+            PbrDrawDiagnostic pbr{};
             if (edited) {
                 scale = edited->scale;
                 if (!edited->environmentMap || (!sourcePaths[2].empty() && edited->paths[2].empty())) scale = 0.f;
@@ -608,25 +834,70 @@ namespace NativePbr
                     auto* environment = views[2] ? views[2].Get() : originalViews[2];
                     const auto environmentView = ViewDescription(environment);
                     const auto environmentFormat = environmentView.Format;
-                    if (NeedsSrgbDecode(views[0] ? ViewDescription(views[0].Get()).Format : baseFormat)) flags |= decodeBase;
-                    if (NeedsSrgbDecode(baseFormat)) flags |= encodeSceneColor;
+                    MaterialMaps maps;
+                    lighting = GetLightingValues(maskPath, &maps, diffusePath);
+                    auto* baseView = views[0] ? views[0].Get() : originalViews[0];
+                    const auto effectiveBaseFormat = ViewDescription(baseView).Format;
+                    const char* baseDecode = LinearFormat(effectiveBaseFormat) != effectiveBaseFormat ?
+                        "硬件 sRGB" : "沿用纹理格式";
+                    if (lighting[55] == 1.f) {
+                        if (LinearFormat(effectiveBaseFormat) == effectiveBaseFormat) baseDecode = "材质指定线性";
+                        else {
+                            auto linear = NamedMaskView(device, context, baseView);
+                            if (linear) {
+                                views[0] = std::move(linear);
+                                flags |= liveDiffuse;
+                                baseDecode = "材质指定线性视图";
+                            }
+                        }
+                    } else if (NeedsSrgbDecode(effectiveBaseFormat) ||
+                               (lighting[55] == 2.f && baseView && LinearFormat(effectiveBaseFormat) == effectiveBaseFormat)) {
+                        auto srgb = ForceManualBaseSrgb() ? ComPtr<ID3D11ShaderResourceView>{} : SrgbColorView(device, baseView);
+                        if (srgb) {
+                            views[0] = std::move(srgb);
+                            flags |= liveDiffuse;
+                            baseDecode = "硬件 sRGB";
+                        } else {
+                            flags |= decodeBase;
+                            baseDecode = "着色器 sRGB";
+                        }
+                    }
+                    if (SeparateVertexOcclusion()) flags |= separateVertexOcclusion;
+                    const auto debugView = MaterialDebugView();
+                    flags |= (debugView & 15u) << debugViewShift;
+                    const auto outputPolicy = SceneOutputPolicy();
+                    if (outputPolicy == 2 || (outputPolicy == 0 && NeedsSrgbDecode(baseFormat)))
+                        flags |= encodeSceneColor;
                     if (NeedsSrgbDecode(environmentFormat)) flags |= decodeEnvironment;
                     if (LinearFormat(environmentFormat) != environmentFormat) flags |= legacyEnvironment;
                     if (environmentView.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE &&
                         environmentView.TextureCube.MipLevels > 1 &&
                         environmentFormat == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                         EndsWithAscii(environmentPath, "_ibl.dds")) flags |= diffuseProbe;
-                    // Skyrim binds a default cube even when the NIF has no cubemap.
-                    if (!views[2] && SameTexturePath(paths[2], "BSShader_DefCubeMap")) flags |= useSceneEnvironment;
-                    if (scale > 0.0f && (flags & (useSceneEnvironment | diffuseProbe)) == 0 &&
+                    // Skyrim may bind a default cube or no SRV for an absent asset.
+                    if (environmentView.ViewDimension != D3D11_SRV_DIMENSION_TEXTURECUBE ||
+                        (!views[2] && SameTexturePath(paths[2], "BSShader_DefCubeMap"))) flags |= useSceneEnvironment;
+                    if ((flags & useSceneEnvironment) != 0 || !IsHdrEnvironment(environmentFormat)) lighting[63] = 0.f;
+                    if (debugView > 15) lighting[47] = static_cast<float>(debugView);
+                    const bool explicitDiffuse = lighting[48] > 0.f;
+                    const float diffuseWeight = explicitDiffuse ? lighting[48] - 1.f :
+                        (lighting[39] > 0.f ? lighting[39] - 1.f : scale);
+                    if (!MaterialPreviewBypassed()) {
+                        flags |= extendedSurface;
+                        const auto normalFormat = ViewDescription(views[1] ? views[1].Get() : originalViews[1]).Format;
+                        if (normalFormat == DXGI_FORMAT_BC5_UNORM) lighting[50] = 1.f;
+                        if (normalFormat == DXGI_FORMAT_BC5_SNORM) lighting[50] = 2.f;
+                    }
+                    const float probeScale = lighting[39] > 0.f ? lighting[39] - 1.f : scale;
+                    pbr = {scale, probeScale, lighting[39] > 0.f, (flags & encodeSceneColor) != 0, baseDecode,
+                        maps.inheritedEffects, maps.overriddenEffects, 0};
+                    if (diffuseWeight > 0.0f && (flags & (useSceneEnvironment | diffuseProbe)) == 0 &&
                         ((flags & (decodeEnvironment | legacyEnvironment)) != 0 ||
                             IsHdrEnvironment(environmentFormat))) {
                         views[irradianceIndex] = GetDiffuseIrradiance(context, device, environment,
                             (flags & decodeEnvironment) != 0);
                         if (views[irradianceIndex]) flags |= legacyDiffuseProbe;
                     }
-                    MaterialMaps maps;
-                    lighting = GetLightingValues(maskPath, &maps);
                     if (layout == MaskLayout::mro &&
                         (EndsWithAscii(maskPath, "_height_mro") || EndsWithAscii(maskPath, "_height_mro.dds")) && !MaterialPreviewBypassed())
                         flags |= heightMask;
@@ -638,12 +909,76 @@ namespace NativePbr
                     bindMap(maps.fuzz, fuzzTextureIndex, fuzzTexture, TextureColorSpace::srgb);
                     bindMap(maps.coatColor, coatColorIndex, coatColorTexture, TextureColorSpace::srgb);
                     bindMap(maps.coatNormal, coatNormalIndex, coatNormalTexture, TextureColorSpace::linear);
-                    if (lighting[15] > 0.f || (scale > 0.f && lighting[1] > 0.f && lighting[16] > 0.f)) {
+                    if (!maps.bentNormal.empty()) {
+                        views[bentNormalIndex] = ReloadTexture(device, maps.bentNormal, DXGI_FORMAT_UNKNOWN,
+                            TextureColorSpace::linear, false, true);
+                        const auto format = ViewDescription(views[bentNormalIndex].Get()).Format;
+                        if (format == DXGI_FORMAT_BC5_SNORM || format == DXGI_FORMAT_R8G8_SNORM ||
+                            format == DXGI_FORMAT_R16G16_SNORM) views[bentNormalIndex].Reset();
+                        lighting[52] = views[bentNormalIndex] ? 1.f : 0.f;
+                        if (!views[bentNormalIndex]) pbr.missingMaps |= 8u;
+                    }
+                    if ((lighting[53] > 0.f || lighting[62] > 0.f) && !maps.sky.empty()) {
+                        views[skyIndex] = ReloadTexture(device, maps.sky, DXGI_FORMAT_UNKNOWN,
+                            TextureColorSpace::linear, true, true);
+                        const auto skyView = ViewDescription(views[skyIndex].Get());
+                        if (skyView.ViewDimension != D3D11_SRV_DIMENSION_TEXTURECUBE || !IsHdrEnvironment(skyView.Format))
+                            views[skyIndex].Reset();
+                        if (!views[skyIndex] || skyView.TextureCube.MipLevels < 2) lighting[62] = 0.f;
+                    }
+                    if (!views[skyIndex]) lighting[53] = lighting[62] = 0.f;
+                    if (WantsRoomCubemapBindings(lighting)) {
+                        unsigned roomMask = 0, roomMipBits = 0;
+                        for (UINT i = 0; i < maps.roomReflection.size(); ++i) {
+                            if (maps.roomReflection[i].empty()) continue;
+                            pbr.roomRequested |= 1u << i;
+                            UINT lastMip = 0;
+                            auto view = ResolveRoomMap(device, i, maps.roomReflection[i], &lastMip);
+                            if (!view) continue;
+                            views[firstRoomReflectionIndex + i] = std::move(view);
+                            roomMask |= 1u << i;
+                            roomMipBits |= lastMip << (4u + i * 5u);
+                        }
+                        pbr.roomBound = roomMask;
+                        // 4 occupancy bits + 4*5 mip bits fit exactly in a float integer.
+                        lighting[97] = static_cast<float>(roomMask | roomMipBits);
+                    }
+                    if (!maps.fuzz.empty() && !views[fuzzTextureIndex]) pbr.missingMaps |= 1u;
+                    if (!maps.coatColor.empty() && !views[coatColorIndex]) pbr.missingMaps |= 2u;
+                    if (!maps.coatNormal.empty() && !views[coatNormalIndex]) pbr.missingMaps |= 4u;
+                    if (maps.emissiveStrength > 0.f) {
+                        auto emissivePath = maps.emissive;
+                        if (emissivePath.empty() && maps.useNifEmissive) {
+                            // NativePBR uses slot 2 on its Environment Map materials.
+                            // No vanilla Glow Map flag is required on this path.
+                            emissivePath = edited ? std::string_view(edited->emissivePath) : textureSetPath(2);
+                        }
+                        bool mountedResource = false;
+                        views[emissiveIndex] = ReloadTexture(device, emissivePath, DXGI_FORMAT_UNKNOWN,
+                            TextureColorSpace::srgb, false, true, &mountedResource);
+                        if (views[emissiveIndex]) {
+                            flags |= emissiveTexture;
+                            lighting[37] = maps.emissiveStrength;
+                            if (mountedResource)
+                                emissionStatus = maps.emissive.empty() ? "自发光使用游戏资源中的 NIF 槽 2" : "自发光使用游戏资源中的覆盖贴图";
+                            else
+                                emissionStatus = maps.emissive.empty() ? "自发光使用 NIF 槽 2 的松散 DDS" : "自发光使用松散覆盖贴图";
+                        } else if (!emissivePath.empty()) {
+                            emissionStatus = "自发光 DDS 尚未加载或无法读取，沿用原材质发光";
+                        }
+                    }
+                    const bool wantsProbeSpecular = probeScale > 0.f && lighting[1] > 0.f && lighting[16] > 0.f;
+                    const bool wantsSkyOcclusion = lighting[60] > 0.f &&
+                        (lighting[53] > 0.f || (lighting[62] > 0.f && lighting[67] == 0.f));
+                    if (lighting[15] > 0.f || wantsProbeSpecular || wantsSkyOcclusion) {
                         if (DynamicProbeRequested())
                             ObserveDynamicProbeDraw(context, reinterpret_cast<const void*>(gameBase + rendererRva));
                         float opacity = 0.f;
-                        views[dynamicProbeIndex] = DynamicProbeView(context, opacity);
-                        if (views[dynamicProbeIndex]) {
+                        ID3D11ShaderResourceView* hitDistance = nullptr;
+                        views[dynamicProbeIndex] = DynamicProbeView(context, opacity, wantsSkyOcclusion ? &hitDistance : nullptr);
+                        views[probeDistanceIndex] = hitDistance;
+                        lighting[60] = hitDistance ? lighting[60] * opacity : 0.f;
+                        if (views[dynamicProbeIndex] && (lighting[15] > 0.f || wantsProbeSpecular)) {
                             flags |= dynamicProbe;
                             if (opacity < 1.f) {
                                 flags |= probeTransition;
@@ -651,7 +986,19 @@ namespace NativePbr
                             }
                         }
                     }
+                    if (!views[probeDistanceIndex]) lighting[60] = 0.f;
+                    if (probeScale <= 0.f || lighting[1] <= 0.f)
+                        reflectionStatus = "静态与动态镜面反射倍率已关闭";
+                    else if ((flags & dynamicProbe) != 0 && wantsProbeSpecular)
+                        reflectionStatus = "镜面可混合动态探针，方向缺失时走静态回退";
+                    else if ((flags & useSceneEnvironment) != 0)
+                        reflectionStatus = DynamicProbeRequested() && wantsProbeSpecular ?
+                            "缺少 cubemap，动态探针未就绪，使用场景环境光" : "缺少 cubemap，使用场景环境光";
+                    else
+                        reflectionStatus = DynamicProbeRequested() && wantsProbeSpecular ?
+                            "动态探针未就绪，使用静态 cubemap" : "使用静态 cubemap";
                 } else {
+                    reflectionStatus = "已命名的 PBR 遮罩无法绑定";
                     layout = MaskLayout::none;
                     if (!reportedViewFailure.exchange(true)) {
                         logMessage("NativePBR: could not bind a named material; leaving the existing shader data in place.\n");
@@ -660,26 +1007,42 @@ namespace NativePbr
             }
 
             if (layout == MaskLayout::none) {
-                if (!flags) return;
+                if (!flags) {
+                    if (*reflectionStatus) ObserveMaterialDiagnostic(maskPath, diffusePath, environmentPath,
+                        record ? Field<std::uint32_t>(record, 0) : 0, "未绑定 PBR", scale, 0.f, reflectionStatus);
+                    return;
+                }
                 lighting = GetLightingValues({});
             }
-            const bool advanced = (flags & heightMask) != 0 || lighting[10] > 0.f ||
+            const bool advanced = (flags & (heightMask | emissiveTexture)) != 0 || lighting[10] > 0.f ||
                 lighting[11] > 0.f || lighting[12] > 0.f || lighting[13] > 0.f ||
-                lighting[18] > 0.f || lighting[26] != 0.f || lighting[28] > 0.f;
+                lighting[18] > 0.f || lighting[26] != 0.f || lighting[28] > 0.f || lighting[38] != 0.f || lighting[52] > 0.f;
             bool usesBasic = false;
-            if (layout != MaskLayout::none && !advanced && record) {
-                if (ours) context->PSGetShader(&previousShader, nullptr, nullptr);
-                if (previousShader.Get() == activeShader) {
-                    const auto technique = Field<std::uint32_t>(record, 0);
-                    if (auto* basic = ShaderForTechnique(device, technique, true)) {
-                        usesBasic = true;
-                        drawShader = basic;
-                    }
-                }
+            if (layout != MaskLayout::none && !advanced) {
+                drawShader = ShaderForTechnique(device, technique, ShaderVariant::basic);
+                usesBasic = drawShader != nullptr;
+            }
+            if (layout != MaskLayout::none && !drawShader) {
+                const bool waterFilm = lighting[10] > 0.f && lighting[54] > 0.f;
+                if (!waterFilm) drawShader = ShaderForTechnique(device, technique, ShaderVariant::dry);
+                if (!ours && !drawShader) drawShader = ShaderForTechnique(device, technique);
+            }
+            if (!ours && !drawShader) {
+                ObserveMaterialDiagnostic(maskPath, diffusePath, environmentPath,
+                    technique, "沿用游戏着色器", originalScale, 0.f,
+                    *reflectionStatus && layout == MaskLayout::none ? reflectionStatus : "无法创建兼容的替换着色器");
+                return;
             }
             const MaterialState state{layoutMagic, static_cast<std::uint32_t>(layout),
                 flags, std::bit_cast<std::uint32_t>(scale)};
             if (!BindMaterialState(context, device, state, views, lighting)) return;
+            if (!maskPath.empty() || !diffusePath.empty()) {
+                const char* variant = layout == MaskLayout::none ? "普通环境遮罩" : usesBasic ? "基础 PBR" : "高级 PBR";
+                const float weight = (flags & dynamicProbe) == 0 ? 0.f : (flags & probeTransition) != 0 ? lighting[36] : 1.f;
+                ObserveMaterialDiagnostic(maskPath, diffusePath, environmentPath,
+                    record ? Field<std::uint32_t>(record, 0) : 0, variant, originalScale, weight, reflectionStatus,
+                    emissionStatus, layout != MaskLayout::none ? &pbr : nullptr);
+            }
             if (traceMaterial[0] && paths[3].find(traceMaterial) != std::string_view::npos) {
                 static thread_local LightingValues lastLighting{};
                 if (lastLighting != lighting) {
@@ -705,6 +1068,15 @@ namespace NativePbr
                 binding.previousShader = std::move(previousShader);
                 binding.installedShader = drawShader;
                 context->PSSetShader(drawShader, nullptr, 0);
+                binding.lamplighterRoute = lamplighterRoute;
+                if (lamplighterRoute) {
+                    static thread_local bool reportedToMenu{};
+                    if (!std::exchange(reportedToMenu, true)) SetLamplighterRouteStatus(RouteStatus::bound);
+                }
+                if (lamplighterRoute && traceMaterial[0] && maskPath.find(traceMaterial) != std::string_view::npos) {
+                    static thread_local bool reportedRoute{};
+                    if (!std::exchange(reportedRoute, true)) logMessage("NativePBR Route57: named draw bound a PBR shader.\n");
+                }
             }
             TraceMaterialState(material, paths[3].empty() ? paths[0] : paths[3], state, views);
             if (layout != MaskLayout::none) {
@@ -763,8 +1135,13 @@ namespace NativePbr
             binding.context->PSGetShader(&current, nullptr, nullptr);
             if (current.Get() == binding.installedShader) {
                 binding.context->PSSetShader(binding.previousShader.Get(), nullptr, 0);
+                if (binding.lamplighterRoute && traceMaterial[0]) {
+                    static thread_local bool reportedRestore{};
+                    if (!std::exchange(reportedRestore, true)) logMessage("NativePBR Route57: restored the prior Lamplighter shader.\n");
+                }
             }
             binding.installedShader = nullptr;
+            binding.lamplighterRoute = false;
             binding.previousShader.Reset();
         }
         unsigned restoreSlots = 0;
@@ -808,9 +1185,19 @@ namespace NativePbr
         shader->SetPrivateData(shaderIdTag, 16, id);
     }
 
+    bool OriginalShaderIdMatches(ID3D11PixelShader* shader, const unsigned char* expected)
+    {
+        std::array<unsigned char, 16> id{};
+        UINT size = static_cast<UINT>(id.size());
+        return shader && SUCCEEDED(shader->GetPrivateData(shaderIdTag, &size, id.data())) &&
+            size == id.size() && std::equal(id.begin(), id.end(), expected);
+    }
+
     bool InstallMaterialHooks(LogFunction log, PatchFunction patch)
     {
         const DWORD traceLength = GetEnvironmentVariableA("NATIVEPBR_TRACE_MATERIAL", traceMaterial, sizeof(traceMaterial));
+        char bridgeFlag[2]{};
+        traceLightBindings = GetEnvironmentVariableA("NATIVEPBR_LIGHT_BRIDGE_TRACE", bridgeFlag, sizeof(bridgeFlag)) == 1 && bridgeFlag[0] == '1';
         if (traceLength >= sizeof(traceMaterial)) traceMaterial[0] = '\0';
         gameBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(gameBase);

@@ -8,7 +8,10 @@ namespace NativePbr
     namespace
     {
         using Microsoft::WRL::ComPtr;
-        constexpr GUID irradianceTag{0xe8f69ab1, 0x664a, 0x450e, {0x80,0x84,0xfa,0xb1,0x2f,0x61,0xfa,0x5c}};
+        constexpr std::array<GUID, 2> irradianceTags{
+            GUID{0xe8f69ab1, 0x664a, 0x450e, {0x80,0x84,0xfa,0xb1,0x2f,0x61,0xfa,0x5c}},
+            GUID{0xe8f69ab2, 0x664a, 0x450e, {0x80,0x84,0xfa,0xb1,0x2f,0x61,0xfa,0x5c}}};
+        constexpr GUID incompatibleTag{0xe8f69ab3, 0x664a, 0x450e, {0x80,0x84,0xfa,0xb1,0x2f,0x61,0xfa,0x5c}};
         constexpr UINT faceSize = 8;
         constexpr UINT faces = 6;
 
@@ -27,13 +30,30 @@ namespace NativePbr
     {
         ComPtr<ID3D11ShaderResourceView> view;
         if (!source) return view;
+        const auto& irradianceTag = irradianceTags[decode];
         UINT size = sizeof(ID3D11ShaderResourceView*);
         if (SUCCEEDED(source->GetPrivateData(irradianceTag, &size, view.GetAddressOf())) && view) return view;
+        UINT incompatible = 0;
+        size = sizeof(incompatible);
+        if (SUCCEEDED(source->GetPrivateData(incompatibleTag, &size, &incompatible)) && incompatible) return {};
         if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return {};
 
+        if (compute.device.Get() != device) {
+            compute = {};
+            compute.device = device;
+        }
+        const auto now = GetTickCount64();
+        if (now < compute.nextDispatch) return {};
+        const auto markIncompatible = [&] {
+            constexpr UINT marker = 1;
+            source->SetPrivateData(incompatibleTag, sizeof(marker), &marker);
+        };
         D3D11_SHADER_RESOURCE_VIEW_DESC sourceView{};
         source->GetDesc(&sourceView);
-        if (sourceView.ViewDimension != D3D11_SRV_DIMENSION_TEXTURECUBE) return {};
+        if (sourceView.ViewDimension != D3D11_SRV_DIMENSION_TEXTURECUBE) {
+            markIncompatible();
+            return {};
+        }
         ComPtr<ID3D11Resource> resource;
         source->GetResource(&resource);
         ComPtr<ID3D11Texture2D> texture;
@@ -42,18 +62,15 @@ namespace NativePbr
         texture->GetDesc(&sourceDesc);
         // Render targets are transient. A 1x1 cube can be an ENB marker.
         if ((sourceDesc.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS)) != 0 ||
-            (sourceDesc.Width >> sourceView.TextureCube.MostDetailedMip) < faceSize) return {};
+            (sourceDesc.Width >> sourceView.TextureCube.MostDetailedMip) < faceSize) {
+            markIncompatible();
+            return {};
+        }
 
         ComPtr<ID3D11ComputeShader> previousShader;
         context->CSGetShader(&previousShader, nullptr, nullptr);
         if (previousShader) return {};
 
-        if (compute.device.Get() != device) {
-            compute = {};
-            compute.device = device;
-        }
-        const auto now = GetTickCount64();
-        if (now < compute.nextDispatch) return {};
         auto& shader = compute.shader[decode];
         if (!shader &&
             FAILED(device->CreateComputeShader(decode ? diffuseIrradianceDecodeSrgb : diffuseIrradianceLinear,
@@ -109,6 +126,7 @@ namespace NativePbr
 
     void InvalidateDiffuseIrradiance(ID3D11ShaderResourceView* source)
     {
-        if (source) source->SetPrivateData(irradianceTag, 0, nullptr);
+        if (!source) return;
+        for (const auto& tag : irradianceTags) source->SetPrivateData(tag, 0, nullptr);
     }
 }

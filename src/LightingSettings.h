@@ -6,20 +6,47 @@
 
 namespace NativePbr
 {
-    // Elements 1 through 10 of the material-state SRV, in shader order.
-    using LightingValues = std::array<float, 40>;
+    // Elements 1 through 26 of the material-state SRV, in shader order.
+    using LightingValues = std::array<float, 104>;
 
     void InitializeLightingSettings();
     bool DynamicProbeRequested();
     unsigned ProbeTransitionMilliseconds();
+    unsigned ProbeCaptureMilliseconds();
+    bool ProbeReprojectionEnabled();
+    unsigned SceneOutputPolicy();
+    bool ForceManualBaseSrgb();
+    bool SeparateVertexOcclusion();
+    bool PreserveEnbShaders();
+    bool LamplighterMaterialRouteEnabled();
+    enum class RouteStatus : std::uint8_t { missing, unsupported, needsEnb, waiting, validated, bound };
+    void SetLamplighterRouteStatus(RouteStatus status);
+    unsigned MaterialDebugView();
     bool MaterialPreviewBypassed();
     void RegisterLightingMenu(void (*log)(const char*));
     struct MaterialMaps
     {
-        std::string_view fuzz, coatColor, coatNormal;
+        std::string_view fuzz, coatColor, coatNormal, emissive, bentNormal, sky;
+        std::array<std::string_view, 4> roomReflection{};
+        float emissiveStrength = 1.f;
+        bool useNifEmissive = false;
+        unsigned inheritedEffects = 0, overriddenEffects = 0;
     };
 
     // Map paths reference this thread's settings snapshot until its next update.
-    LightingValues GetLightingValues(std::string_view maskPath, MaterialMaps* maps = nullptr);
+    LightingValues GetLightingValues(std::string_view maskPath, MaterialMaps* maps = nullptr, std::string_view baseTexture = {});
+    struct PbrDrawDiagnostic
+    {
+        float materialScale;
+        float resolvedScale;
+        bool overrideScale;
+        bool sceneEncoded;
+        const char* baseDecode;
+        unsigned inheritedEffects, overriddenEffects, missingMaps;
+        unsigned roomRequested{}, roomBound{};
+    };
+    void ObserveMaterialDiagnostic(std::string_view mask, std::string_view base, std::string_view environment,
+        unsigned technique, const char* state, float scale, float probeWeight, const char* reflection = "",
+        const char* emission = "", const PbrDrawDiagnostic* pbr = nullptr);
     bool HasLightingAdjustment(const LightingValues& values, bool includeSurfaceLayers = true);
 }

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@ namespace NativePbr
         constexpr ULONGLONG pollMilliseconds = 500;
         constexpr ULONGLONG keepMilliseconds = 120'000;
         constexpr std::size_t maxFileSize = 512u * 1024u * 1024u;
+        std::uintptr_t resourceGameBase = 0;
 
         constexpr std::uint32_t FourCC(char a, char b, char c, char d)
         {
@@ -371,12 +373,56 @@ namespace NativePbr
             return bytes;
         }
 
+        std::shared_ptr<FileBytes> ReadMountedResource(const std::wstring& path)
+        {
+            // Skyrim SE 1.5.97 BSResourceNiBinaryStream. Let the engine resolve
+            // the mounted archive and priority rather than guessing from names.
+            constexpr std::uintptr_t openRva = 0xc76060;  // Address Library 69636
+            constexpr std::uintptr_t closeRva = 0xc76340; // Address Library 69638
+            if (!resourceGameBase || !path.starts_with(L"data\\") ||
+                !std::all_of(path.begin(), path.end(), [](wchar_t c) { return c > 0 && c < 128; })) return {};
+            std::string name;
+            name.reserve(path.size() - 5);
+            for (const auto c : std::wstring_view(path).substr(5)) name.push_back(static_cast<char>(c));
+            using Read = std::uint32_t (*)(void*, void*, std::uint32_t, std::uint32_t*, std::uint32_t);
+            struct Stream
+            {
+                void* table;
+                std::uint32_t absolutePosition, padding;
+                Read read;
+                void* write;
+                const void* resource;
+                void* buffer;
+                std::uint64_t positionAndError;
+            };
+            static_assert(sizeof(Stream) == 0x38 && offsetof(Stream, resource) == 0x20);
+            using Open = Stream* (*)(Stream*, const char*, bool, void*);
+            using Close = void (*)(Stream*);
+            struct Resource
+            {
+                Stream stream{};
+                Close close;
+                ~Resource() { close(&stream); }
+            } input{{}, reinterpret_cast<Close>(resourceGameBase + closeRva)};
+            reinterpret_cast<Open>(resourceGameBase + openRva)(&input.stream, name.c_str(), false, nullptr);
+            if (!input.stream.resource || !input.stream.read) return {};
+            std::uint32_t size = 0;
+            std::memcpy(&size, static_cast<const char*>(input.stream.resource) + 8, sizeof(size));
+            constexpr std::uint32_t minimumDdsSize = sizeof(DdsHeader) + 4;
+            if (size < minimumDdsSize || size > maxFileSize) return {};
+            auto bytes = std::make_shared<FileBytes>(size);
+            std::uint32_t component = 1;
+            if (input.stream.read(&input.stream, bytes->data(), size, &component, 1) != size) return {};
+            return bytes;
+        }
+
         struct ViewKey
         {
             ID3D11Device* device;
             DXGI_FORMAT originalFormat;
             TextureColorSpace colorSpace;
             bool cube;
+            MissingTexturePolicy missing;
             bool operator==(const ViewKey&) const = default;
         };
 
@@ -385,6 +431,7 @@ namespace NativePbr
             ViewKey key;
             std::uint64_t attempted = 0;
             ComPtr<ID3D11ShaderResourceView> current;
+            bool resourceAttempted = false, fromResource = false;
         };
 
         struct WatchedTexture
@@ -441,6 +488,18 @@ namespace NativePbr
                 } else if (file.lastObserved != stamp) {
                     file.lastObserved = stamp;
                     file.requested = true;
+                    if (!stamp) {
+                        file.loaded.reset();
+                        file.contents.reset();
+                        for (auto& view : file.views) {
+                            view.resourceAttempted = false;
+                            if (view.key.missing == MissingTexturePolicy::useFallback) {
+                                view.current.Reset();
+                                view.fromResource = false;
+                                view.attempted = 0;
+                            }
+                        }
+                    }
                     return;  // Let temporary files and non-atomic writes settle.
                 }
                 if (!stamp || !file.requested) return;
@@ -489,21 +548,25 @@ namespace NativePbr
         }
     }
 
-    void InitializeTextureReload()
+    void InitializeTextureReload(std::uintptr_t gameBase)
     {
+        resourceGameBase = gameBase;
         (void)TextureCache();
     }
 
     ComPtr<ID3D11ShaderResourceView> ReloadTexture(ID3D11Device* device, std::string_view texturePath,
-        DXGI_FORMAT originalFormat, TextureColorSpace colorSpace, bool cube, bool loadOnFirstUse)
+        DXGI_FORMAT originalFormat, TextureColorSpace colorSpace, bool cube, bool loadOnFirstUse,
+        bool* loadedFromGameResource, MissingTexturePolicy missing)
     {
+        if (loadedFromGameResource) *loadedFromGameResource = false;
         if (!device || texturePath.empty()) return {};
         auto& cache = TextureCache();
-        const ViewKey key{ device, originalFormat, colorSpace, cube };
+        const ViewKey key{ device, originalFormat, colorSpace, cube, missing };
         const auto matches = [&](const TextureView& view) { return view.key == key; };
         std::shared_ptr<WatchedTexture> file;
         std::shared_ptr<FileBytes> contents;
-        std::uint64_t revision;
+        std::uint64_t revision = 0;
+        bool tryMountedResource = false;
         {
             std::lock_guard lock(cache.mutex);
             auto it = cache.textures.find(texturePath);
@@ -524,21 +587,34 @@ namespace NativePbr
                 file->requested = true;
             }
             SchedulePoll(cache, file->lastUse);
-            if (!file->contents || view->attempted == file->revision) return view->current;
-
-            contents = file->contents;
-            revision = file->revision;
-            view->attempted = revision;
+            if (file->contents && view->attempted != file->revision) {
+                contents = file->contents;
+                revision = file->revision;
+                view->attempted = revision;
+            } else if (loadedFromGameResource && resourceGameBase && file->observed && !file->lastObserved &&
+                !view->resourceAttempted) {
+                view->resourceAttempted = true;
+                tryMountedResource = true;
+            } else {
+                if (loadedFromGameResource) *loadedFromGameResource = view->fromResource;
+                return view->current;
+            }
         }
 
-        auto replacement = CreateView(device, *contents, originalFormat, colorSpace, cube);
+        if (tryMountedResource) contents = ReadMountedResource(file->path);
+        auto replacement = contents ? CreateView(device, *contents, originalFormat, colorSpace, cube) : ComPtr<ID3D11ShaderResourceView>{};
         std::lock_guard lock(cache.mutex);
         auto view = std::find_if(file->views.begin(), file->views.end(), matches);
-        if (replacement && view->attempted == revision) view->current = std::move(replacement);
-        if (file->revision == revision && std::all_of(file->views.begin(), file->views.end(),
+        if ((replacement || missing == MissingTexturePolicy::useFallback) &&
+            (tryMountedResource ? !file->lastObserved : view->attempted == revision)) {
+            view->current = std::move(replacement);
+            view->fromResource = tryMountedResource && view->current.Get();
+        }
+        if (!tryMountedResource && file->revision == revision && std::all_of(file->views.begin(), file->views.end(),
                 [revision](const TextureView& entry) { return entry.attempted == revision; })) {
             file->contents.reset();
         }
+        if (loadedFromGameResource) *loadedFromGameResource = view->fromResource;
         return view->current;
     }
 }

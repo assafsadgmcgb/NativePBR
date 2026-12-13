@@ -1,6 +1,15 @@
-# NativePBR 0.33 for Skyrim SE
+# NativePBR for Skyrim SE
 
 NativePBR adds physically based lighting to compatible Skyrim SE Environment Map materials. This ENB build targets **Skyrim SE 1.5.97 and SKSE 2.0.20**.
+
+## 0.60-dev 诊断预发布
+
+本分支包含 0.60-dev Diagnostics 源码。隔离实测中，「真龙之躯」在 Lamplighter 1.2.0 的 `01400201` 路径下进入 PBR。正式游戏的 `01404201`（`DEFSHADOW`）已确认回退，建议在隔离 MO2 档案中测试。
+
+- [0.60-dev 预发布与下载](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.60-dev)
+- [0.60-dev 中文更新说明](docs/0.60-dev.zh-CN.md)
+
+## 0.33 稳定版
 
 - [下载 0.33 的 MO2 安装包](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.33)
 - [中文功能教程](docs/usage.zh-CN.md)

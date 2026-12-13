@@ -1,13 +1,15 @@
 param(
     [Parameter(Mandatory)][string]$ShaderArchive,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/staging/SKSE/Plugins/NativePBR'),
-    [switch]$Basic
+    [switch]$Basic,
+    [switch]$Dry
 )
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot
 $sourceRoot = Join-Path $project 'vendor/aers/Lighting'
-$buildDirectory = Join-Path $project 'build/skyrim'
+$variantWork = if ($Basic) { 'build/skyrim-basic' } elseif ($Dry) { 'build/skyrim-dry' } else { 'build/skyrim' }
+$buildDirectory = Join-Path $project $variantWork
 $null = New-Item -ItemType Directory -Path $buildDirectory -Force
 
 function Replace-Unique([string]$Source, [string]$Before, [string]$After) {
@@ -204,9 +206,16 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
     $original = [byte[]]::new($length)
     [Array]::Copy($bytes, $offset, $original, 0, $length)
     $shaderId = [Convert]::ToHexString($original[4..19]).ToLowerInvariant()
+    # Other passes in the archive reuse these IDs. The Lighting pass writes
+    # scene color, motion vectors and normals, so single-target passes are not candidates.
+    if (@(Read-Signature $original 'OSGN').Count -ne 3) {
+        Write-Verbose ('Excluded {0:x8} ({1}): not a three-target Lighting pass.' -f $technique, $shaderId)
+        continue
+    }
     $file = Join-Path $buildDirectory ('{0:x8}.hlsl' -f $technique)
     $wrapper = @('#define PIXELSHADER', '#define ENVMAP')
     if ($Basic) { $wrapper += '#define NATIVEPBR_BASIC' }
+    if ($Dry) { $wrapper += '#define NATIVEPBR_DRY' }
     foreach ($flag in $flags.Keys) {
         if ($technique -band $flags[$flag]) {
             $wrapper += "#define $flag"
@@ -236,6 +245,13 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
     $originalBindings = @([regex]::Matches([NativePbr.ShaderCompiler]::Disassemble($original), $bindingPattern).Value)
     $compiledBindings = @([regex]::Matches([NativePbr.ShaderCompiler]::Disassemble($compiled), $bindingPattern).Value)
     $nativePbrBindings = @(
+        'dcl_resource_texturecube (float,float,float,float) t107'
+        'dcl_resource_texturecube (float,float,float,float) t108'
+        'dcl_resource_texturecube (float,float,float,float) t109'
+        'dcl_resource_texturecube (float,float,float,float) t110'
+        'dcl_resource_texturecube (float,float,float,float) t111'
+        'dcl_resource_texturecube (float,float,float,float) t112'
+        'dcl_resource_texture2d (float,float,float,float) t114'
         'dcl_resource_buffer (uint,uint,uint,uint) t122'
         'dcl_resource_texture2d (float,float,float,float) t123'
         'dcl_resource_texture2d (float,float,float,float) t124'
@@ -246,6 +262,8 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
     )
     if (!$Basic) {
         $nativePbrBindings += @(
+            'dcl_resource_texture2d (float,float,float,float) t113'
+            'dcl_resource_texture2d (float,float,float,float) t115'
             'dcl_resource_texture2d (float,float,float,float) t116'
             'dcl_resource_texture2d (float,float,float,float) t117'
             'dcl_resource_texture2d (float,float,float,float) t118'

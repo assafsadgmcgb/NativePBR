@@ -3,6 +3,7 @@ param(
     [string]$MsvcRoot,
     [string]$SdkIncludes,
     [string]$SdkLibraries,
+    [switch]$ReuseStagedShaders,
     [string]$StagingRoot = (Join-Path $PSScriptRoot "../build/staging")
 )
 
@@ -12,13 +13,26 @@ $staging = Join-Path $StagingRoot 'SKSE/Plugins'
 $null = New-Item -ItemType Directory -Path $staging -Force
 $shaderOutput = Join-Path $staging 'NativePBR'
 
-& (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $shaderOutput
 $basicOutput = Join-Path $shaderOutput 'Basic'
-& (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $basicOutput -Basic
-if (Compare-Object (Get-Content "$shaderOutput/techniques.txt") (Get-Content "$basicOutput/techniques.txt")) {
-    throw 'Basic and advanced shader technique manifests differ.'
+$dryOutput = Join-Path $shaderOutput 'Dry'
+if (!$ReuseStagedShaders) {
+    & (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $shaderOutput
+    & (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $basicOutput -Basic
+    & (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $dryOutput -Dry
+} else {
+    foreach ($dir in $shaderOutput,$basicOutput,$dryOutput) {
+        if (@(Get-ChildItem -LiteralPath $dir -File -Filter '*.cso').Count -ne 96) {
+            throw "Expected 96 staged shaders: $dir"
+        }
+    }
+}
+foreach ($variant in $basicOutput, $dryOutput) {
+    if (Compare-Object (Get-Content "$shaderOutput/techniques.txt") (Get-Content "$variant/techniques.txt")) {
+        throw "Shader technique manifest differs for $variant."
+    }
 }
 Copy-Item -LiteralPath (Join-Path $project 'config/WatchedNifs.txt') -Destination $shaderOutput -Force
+Copy-Item -LiteralPath (Join-Path $project 'config/NativePBR.example.ini') -Destination $shaderOutput -Force
 
 $dll = Join-Path $staging 'NativePBR.dll'
 $objectDirectory = (Join-Path $StagingRoot 'obj') + [IO.Path]::DirectorySeparatorChar
@@ -68,3 +82,20 @@ if ($LASTEXITCODE) {
     throw "NativePBR DLL build failed with exit code $LASTEXITCODE."
 }
 Get-Item -LiteralPath $dll | Select-Object FullName, Length
+
+$toolsOutput = Join-Path $StagingRoot 'Tools'
+$null = New-Item -ItemType Directory -Path $toolsOutput -Force
+$inspector = Join-Path $toolsOutput 'NativePBR-Inspect.exe'
+$inspectorArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/W4','/O2','/MT',
+    "/Fo$(Join-Path $objectDirectory 'Inspect-NifMaterials.obj')",
+    (Join-Path $project 'tools/Inspect-NifMaterials.cpp'))
+$inspectorArgs += @($compilerArgs | Where-Object { $_.StartsWith('/I') })
+$inspectorLink = @("/OUT:$inspector") + @($linkerArgs | Where-Object { $_.StartsWith('/LIBPATH:') })
+& $compiler @inspectorArgs (Join-Path $objectDirectory 'NifMaterialReload.obj') /link @inspectorLink
+if ($LASTEXITCODE) {
+    throw "NativePBR inspector build failed with exit code $LASTEXITCODE."
+}
+foreach ($tool in 'Inspect-Mo2Materials.ps1', 'Inspect-AssetSources.mjs', 'Import-CsRmaos.ps1', 'Build-NormalMips.py', 'Build-MetalCoverageMips.py', 'Bake-SkyVisibility.py', 'prefilter_environment.py', 'Bake-BrdfLut.py', 'Build-MaterialMips.py', 'Pack-MaterialMask.py', 'Test-MaterialMix51.py', 'MaterialMix51.zh-CN.md', 'MaterialMips.zh-CN.md', 'Parameters.zh-CN.md', 'Performance52.zh-CN.md', 'Performance53.zh-CN.md', 'Runtime54.zh-CN.md') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $tool) -Destination $toolsOutput -Force
+}
+

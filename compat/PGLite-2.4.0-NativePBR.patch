@@ -63,7 +63,7 @@ index 059f759..f215aad 100644
  else()
    set(PG_FULL_VERSION "${PG_VERSION}")
  endif()
-+string(APPEND PG_FULL_VERSION "+nativepbr.1")
++string(APPEND PG_FULL_VERSION "+nativepbr.2")
  
  project(PGLite VERSION ${PG_VERSION} LANGUAGES CXX)
  
@@ -72,7 +72,7 @@ new file mode 100644
 index 0000000..6b039e7
 --- /dev/null
 +++ b/PGLib/include/pgutil/NativePbrMaterial.hpp
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,40 @@
 +#pragma once
 +
 +#include "NifFile.hpp"
@@ -84,19 +84,17 @@ index 0000000..6b039e7
 +
 +inline bool hasMaskSuffix(std::string_view path)
 +{
-+    constexpr std::string_view orm = "_orm.dds";
-+    constexpr std::string_view mro = "_mro.dds";
-+    if (path.size() < orm.size())
-+        return false;
-+
-+    path.remove_prefix(path.size() - orm.size());
-+    char suffix[orm.size()];
-+    for (std::size_t i = 0; i < path.size(); ++i) {
-+        const char c = path[i];
-+        suffix[i] = c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-+    }
-+    const std::string_view normalized(suffix, sizeof(suffix));
-+    return normalized == orm || normalized == mro;
++    const auto endsWith = [path](std::string_view suffix) {
++        if (path.size() < suffix.size()) return false;
++        const auto tail = path.substr(path.size() - suffix.size());
++        for (std::size_t i = 0; i < tail.size(); ++i) {
++            const char c = tail[i];
++            const char folded = c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
++            if (folded != suffix[i]) return false;
++        }
++        return true;
++    };
++    return endsWith("_orm.dds") || endsWith("_mro.dds") || endsWith("_rmaos.dds");
 +}
 +
 +inline bool isEnvironmentMaterial(const nifly::NifFile& nif, const nifly::NiShader* shader)
