@@ -86,7 +86,7 @@ $source = Replace-Unique $source '    PS_OUTPUT output;' @'
     const bool hasPbrState = pbrState.x == 0x4E504252;
     const uint pbrFlags = hasPbrState ? pbrState.z : 0;
     const uint namedLayout = hasPbrState ? (pbrState.y & 255u) : 0;
-    const float pbrMipBias = namedLayout && (pbrState.y & 1024u) ? 0.5 : 0.0;
+    const float pbrMipBias = namedLayout && (pbrState.y & 1024u) ? 0.875 : 0.0;
 '@
 $source = Replace-Unique $source '    float2 v_TexCoords = input.TexCoords.xy;' @'
     float2 v_TexCoords = input.TexCoords.xy;

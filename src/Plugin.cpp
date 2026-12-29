@@ -801,7 +801,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SkseInterface* skse
     if (!skse || !info) {
         return false;
     }
-    *info = { 1, "NativePBR", 93 };
+    *info = { 1, "NativePBR", 94 };
     return !skse->isEditor && skse->runtimeVersion == supportedRuntime;
 }
 
@@ -811,7 +811,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SkseInterface* skse)
         return false;
     }
     InitializeLog();
-    Log("NativePBR 0.93-dev ENB lighting: SKSE plugin loaded.\n");
+    Log("NativePBR 0.94-dev ENB lighting: SKSE plugin loaded.\n");
     NativePbr::InitializeLightingSettings();
     if (skse->skseVersion && skse->queryInterface && skse->getPluginHandle) {
         const auto* messaging = static_cast<const SkseMessagingInterface*>(

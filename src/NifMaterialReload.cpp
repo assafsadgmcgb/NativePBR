@@ -85,8 +85,8 @@ namespace NativePbr
         std::mutex discoveryLock;
         // Keep negative discoveries out of the permanent live-edit set.
         constexpr std::size_t negativeLimit = 2048;
-        constexpr std::size_t idleWatchTarget = 512;
-        constexpr ULONGLONG idleWatchMs = 300000;
+        constexpr std::size_t idleWatchTarget = 256;
+        constexpr ULONGLONG idleWatchMs = 120000;
         std::map<std::wstring, ULONGLONG, std::less<>> discovered;
         std::deque<std::wstring> negative;
         void RememberNegative(std::wstring path)
@@ -389,6 +389,8 @@ namespace NativePbr
                 const bool removed = watched.stamp.has_value();
                 watched.stamp.reset();
                 watched.pending.reset();
+
+
                 return removed;
             }
             if (stamp == watched.stamp) {
@@ -473,6 +475,8 @@ namespace NativePbr
                     ++removed;
                     return true;
                 }),models.end());
+                // Release the peak from loading a large world. Avoid resizing on ordinary churn.
+                if (removed && models.capacity() > 4 * models.size()) models.shrink_to_fit();
                 return removed;
             }
         };
@@ -557,10 +561,27 @@ namespace NativePbr
                     if (!added.empty())
                         std::erase_if(directories, [](const auto& item) { return !item.second.retained; });
                     std::set<HANDLE> dirty;
+                    // Change notification handles remain signalled until rearmed. In the
+                    // common idle case scan a whole group with one non-blocking syscall.
+                    HANDLE group[MAXIMUM_WAIT_OBJECTS];
+                    DWORD groupSize = 0;
+                    auto check = [&] {
+                        if (!groupSize) return;
+                        if (WaitForMultipleObjects(groupSize, group, FALSE, 0) != WAIT_TIMEOUT) {
+                            for (DWORD i = 0; i < groupSize; ++i)
+                                if (WaitForSingleObject(group[i], 0) == WAIT_OBJECT_0) dirty.insert(group[i]);
+                        }
+                        groupSize = 0;
+                    };
                     for (auto& [directory, watch] : directories) {
+                        if (watch.signal == INVALID_HANDLE_VALUE) continue;
+                        group[groupSize++] = watch.signal;
+                        if (groupSize == MAXIMUM_WAIT_OBJECTS) check();
+                    }
+                    check();
+                    if (!dirty.empty()) for (auto& [directory, watch] : directories) {
                         auto& signal = watch.signal;
-                        if (signal != INVALID_HANDLE_VALUE && WaitForSingleObject(signal, 0) == WAIT_OBJECT_0) {
-                            dirty.insert(signal);
+                        if (dirty.contains(signal)) {
                             if (!FindNextChangeNotification(signal)) {
                                 for (auto& model : watches->models)
                                     if (model.directorySignal == signal) model.directorySignal = INVALID_HANDLE_VALUE;
@@ -587,7 +608,7 @@ namespace NativePbr
                         if (log) {
                             nextReport = now + 60000;
                             char line[192]{};
-                            std::snprintf(line,sizeof(line),"Cache93 NIF ms=%llu models=%zu directories=%zu negative=%zu retired=%zu\n",
+                            std::snprintf(line,sizeof(line),"Cache94 NIF ms=%llu models=%zu directories=%zu negative=%zu retired=%zu\n",
                                 now,watches->models.size(),directories.size(),negative.size(),retired);
                             log(line);
                         }

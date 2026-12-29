@@ -614,7 +614,7 @@ namespace NativePbr
         }
         if (report) {
             char line[192]{};
-            std::snprintf(line,sizeof(line),"Cache93 DDS paths=%zu live=%zu cpuBytes=%zu expired=%zu\n",
+            std::snprintf(line,sizeof(line),"Cache94 DDS paths=%zu live=%zu cpuBytes=%zu expired=%zu\n",
                 paths,live,resident,expired.size());
             report(line);
         }
