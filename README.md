@@ -1,52 +1,21 @@
-# NativePBR for Skyrim SE
+# NativePBR 0.92-dev
 
-NativePBR adds physically based lighting to compatible Skyrim SE Environment Map materials. This ENB build targets **Skyrim SE 1.5.97 and SKSE 2.0.20**.
+[GitHub Release 与安装包](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.92-dev)
 
-## 0.60 Diagnostics 正式发行
+修复无效 NIF 目录监听句柄累积，收紧 Lamplighter 着色器缓存匹配，复用材质状态缓冲。
 
-本分支包含 0.60-dev Diagnostics 源码。隔离实测中，「真龙之躯」在 Lamplighter 1.2.0 的 `01400201` 路径下进入 PBR。正式游戏的 `01404201`（`DEFSHADOW`）已确认回退，建议在隔离 MO2 档案中测试。
+**适用环境**　Skyrim SE 1.5.97、SKSE 2.0.20、ENB 0.505。保留原构建标识，正式发布该构建不代表通过 1.00 稳定版验收。
 
-- [0.60 Diagnostics 发行与下载](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.60-dev)
-- [0.60-dev 中文更新说明](docs/0.60-dev.zh-CN.md)
+**已知限制**　这项修复不能解释全部长期内存增长。室外暗部和颗粒表现仍受渲染环境影响。
 
-## 0.33 历史发行
+### 下载与安装
 
-- [下载 0.33 的 MO2 安装包](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.33)
-- [中文功能教程](docs/usage.zh-CN.md)
-- [Optional PGLite 2.4.0 compatibility build](https://github.com/assafsadgmcgb/PGPatcher/releases/tag/pglite-2.4.0-nativepbr.1)
-- [Example settings](config/NativePBR.example.ini)
+- MO2 用户安装 `NativePBR-0.92-dev-ENB-IsolatedCandidate.zip`，保留个人 INI，停用旧版 NativePBR。DLL 与全部 288 个着色器须配套切换。回退时停用本包并恢复原版优先级。
+- 源码见本页 Source code 或[对应版本标签](https://github.com/assafsadgmcgb/NativePBR/tree/v0.92-dev)。随附的两份中文文档以 H3 为进度基准，早期版本没有包含所有后续功能。
+- [开发路线图](https://github.com/assafsadgmcgb/NativePBR/blob/v0.92-dev/docs/ROADMAP.zh-CN.md) · [0.96–0.99 未完成项与验收条件](https://github.com/assafsadgmcgb/NativePBR/blob/v0.92-dev/docs/STATUS-0.96-0.99.zh-CN.md)
 
-## 实机演示
+安装包 SHA-256 为 `b89e9a6b921ed1928c80d4475255ff57375133ab767d4add697f8c417af6d762`。
 
-https://github.com/user-attachments/assets/12f35a6b-825e-4da4-aed1-0bcbc9157e8d
+### 从源码构建
 
-[下载原始画质 MP4](https://github.com/assafsadgmcgb/NativePBR/releases/download/v0.33/NativePBR-demo.mp4)
-
-## 安装与使用
-
-1. 在 MO2 安装 Release 中的 NativePBR-0.33-SE1597-ENB.zip。停用旧版 NativePBR，保留整包的 DLL、两套着色器和监视配置。
-2. 用 SKSE 启动游戏。支持的 NIF 形状使用 Environment Map 材质，第 5 号环境遮罩槽可指定 *_mro.dds、*_orm.dds 或 *_rmaos.dds。第 4 号槽可沿用模型的环境立方贴图。
-3. 安装 SKSE Menu Framework 后，打开「NativePBR → 光照与材质」。按「保存设置」将配置写到 MO2 生效的 Data/SKSE/Plugins/NativePBR.ini。
-
-## 功能入口
-
-| 功能 | 从哪里开始 |
-| --- | --- |
-| 基础 PBR、静态环境反射 | 穿上兼容的 Environment Map 装备后自动启用。支持 MRO、ORM 和 RMAOS。 |
-| 昼夜及室内调光、微阴影 | 展开对应场景分组或「材质与光源」。 |
-| 动态镜面与漫反射 | 先勾选「动态反射与环境光 → 启用动态环境探针」。想影响表面照度，再调场景分组的「动态探针漫反射」。 |
-| 湿润、流水、雨滴和水膜 | 调高「装备湿润与雨水 → 装备湿润」，在室外雨天观察。 |
-| 绒毛、微闪、清漆、透射与散射 | 进入「多材质覆盖」，按真实遮罩路径选中部位，再展开效果组。 |
-| MRO 视差、模型接入与热重载 | 在模型的环境遮罩槽绑定正确打包的 DDS，可编辑生效的松散 DDS 和受监测的 NIF 材质。 |
-
-[逐项开启步骤、贴图通道表和故障排查](docs/usage.zh-CN.md)
-
-本版在隔离 ENB 档案验证了风宅灯光变化、溪木镇昼夜和雨天，以及游戏菜单中的 A/B 与单材质保存。
-
-## Build and attribution
-
-Use x64 MSVC and run the installer build with your Skyrim SE 1.5.97 shader archive.
-
-    ./tools/Build-Plugin.ps1 -ShaderArchive "<Skyrim installation>/Data/Skyrim - Shaders.bsa"
-
-See [PGLite compatibility](compat/README.md) for the optional downstream patch. The Lighting reference in vendor/aers comes from [aers/Skyrim-SE-Shader-Tools](https://github.com/aers/Skyrim-SE-Shader-Tools/tree/b54d184a5c3acc25c60e6666a46c68b09a3759ed) and retains its [MIT license](vendor/aers/LICENSE).
+使用 VS 2022 x64 Build Tools、Windows SDK 和 PowerShell 7。解压本标签的配套安装包，运行 `build.cmd "D:\Reference\SKSE\Plugins\NativePBR"`，参数指向包含 techniques.txt、Basic 和 Dry 的目录。使用独立构建目录，保留用户配置。第三方许可见 vendor。源码快照不含本机自动化驱动、游戏数据或私人配置。

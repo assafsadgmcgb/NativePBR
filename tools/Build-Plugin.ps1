@@ -1,5 +1,6 @@
 param(
-    [Parameter(Mandatory)][string]$ShaderArchive,
+    [string]$ShaderArchive,
+    [string]$ReferenceShaderDirectory,
     [string]$MsvcRoot,
     [string]$SdkIncludes,
     [string]$SdkLibraries,
@@ -16,9 +17,18 @@ $shaderOutput = Join-Path $staging 'NativePBR'
 $basicOutput = Join-Path $shaderOutput 'Basic'
 $dryOutput = Join-Path $shaderOutput 'Dry'
 if (!$ReuseStagedShaders) {
-    & (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $shaderOutput
-    & (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $basicOutput -Basic
-    & (Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1') -ShaderArchive $ShaderArchive -OutputDirectory $dryOutput -Dry
+    $shaderBuild = Join-Path $PSScriptRoot 'Build-SkyrimShaders.ps1'
+    if ($ShaderArchive) {
+        & $shaderBuild -ShaderArchive $ShaderArchive -OutputDirectory $shaderOutput
+        & $shaderBuild -ShaderArchive $ShaderArchive -OutputDirectory $basicOutput -Basic
+        & $shaderBuild -ShaderArchive $ShaderArchive -OutputDirectory $dryOutput -Dry
+    } elseif ($ReferenceShaderDirectory) {
+        & $shaderBuild -ReferenceShaderDirectory $ReferenceShaderDirectory -OutputDirectory $shaderOutput
+        & $shaderBuild -ReferenceShaderDirectory (Join-Path $ReferenceShaderDirectory 'Basic') -OutputDirectory $basicOutput -Basic
+        & $shaderBuild -ReferenceShaderDirectory (Join-Path $ReferenceShaderDirectory 'Dry') -OutputDirectory $dryOutput -Dry
+    } else {
+        throw 'Supply ShaderArchive or ReferenceShaderDirectory, or reuse staged shaders.'
+    }
 } else {
     foreach ($dir in $shaderOutput,$basicOutput,$dryOutput) {
         if (@(Get-ChildItem -LiteralPath $dir -File -Filter '*.cso').Count -ne 96) {
@@ -37,6 +47,28 @@ Copy-Item -LiteralPath (Join-Path $project 'config/NativePBR.example.ini') -Dest
 $dll = Join-Path $staging 'NativePBR.dll'
 $objectDirectory = (Join-Path $StagingRoot 'obj') + [IO.Path]::DirectorySeparatorChar
 $null = New-Item -ItemType Directory -Path $objectDirectory -Force
+$packIds = foreach ($row in Get-Content -LiteralPath "$shaderOutput/techniques.txt") {
+    if ($row -cnotmatch '^([0-9a-f]{8}) ([0-9a-f]{32})$') { throw "Invalid packaged technique: $row" }
+    $technique = $Matches[1]
+    $original = $Matches[2]
+    $variants = foreach ($directory in $shaderOutput, $basicOutput, $dryOutput) {
+        $shaderPath = Join-Path $directory "$original.cso"
+        $shader = [IO.File]::ReadAllBytes($shaderPath)
+        if ($shader.Length -lt 32 -or [Text.Encoding]::ASCII.GetString($shader, 0, 4) -ne 'DXBC' -or
+            [BitConverter]::ToUInt32($shader, 24) -ne $shader.Length) { throw "Invalid DXBC: $shaderPath" }
+        '{' + ($shader[4..19] -join ',') + '}'
+    }
+    [pscustomobject]@{
+        Original = $original
+        Entry = '    {{' + ([Convert]::FromHexString($original) -join ',') + '},0x' + $technique + 'u,' +
+            ($variants -join ',') + '},'
+    }
+}
+if (@($packIds).Count -ne 96 -or @($packIds.Original | Sort-Object -Unique).Count -ne 96) {
+    throw 'Expected 96 unique packaged shader IDs.'
+}
+$packHeader = @('constexpr PackShaderIds shaderPack[] = {') + @($packIds | Sort-Object Original | Select-Object -ExpandProperty Entry) + @('};')
+[IO.File]::WriteAllLines((Join-Path $objectDirectory 'ShaderPackData.h'), $packHeader)
 $irradianceObject = Join-Path $objectDirectory 'DiffuseIrradiance.cso'
 $irradianceSource = Join-Path $project 'shaders/DiffuseIrradiance.hlsl'
 $irradianceHeader = foreach ($entry in 'Linear','DecodeSrgb') {
@@ -47,7 +79,7 @@ $irradianceHeader = foreach ($entry in 'Linear','DecodeSrgb') {
 [IO.File]::WriteAllLines((Join-Path $objectDirectory 'DiffuseIrradianceBytecode.h'), [string[]]$irradianceHeader)
 $probeSource = Join-Path $project 'shaders/DynamicProbe.hlsl'
 $probeObject = Join-Path $objectDirectory 'DynamicProbe.cso'
-$probeHeader = foreach ($entry in 'Capture','Summarize','Prefilter') {
+$probeHeader = foreach ($entry in 'Capture','Summarize','Prefilter','EnbGgx') {
     & (Join-Path $PSScriptRoot 'Compile-Shader.ps1') -Source $probeSource -EntryPoint $entry -Output $probeObject -Target cs_5_0 | Out-Null
     $bytes = [IO.File]::ReadAllBytes($probeObject)
     'inline constexpr unsigned char dynamicProbe' + $entry + '[] = {' + ($bytes -join ',') + '};'

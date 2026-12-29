@@ -6,7 +6,7 @@
 
 需要 Python 3.11+、NumPy、Pillow（建议新版本以解码 BC7）。底色、遮罩及法线必须尺寸一致、UV 对齐、为同一材质的 2D 二次幂纹理；工具不能识别错用的 UV。使用新的输出目录。
 
-    python -B .\Tools\Build-MaterialMips.py ".\Textures\lance_d.dds" ".\Textures\lance_mro.dds" ".\Textures\lance_n.dds" ".\Tests\lance-combined" --layout mro --alpha-role unused --base-space auto --normal-encoding rgb
+    python -B .\Tools\Build-MaterialMips.py "D:\Textures\lance_d.dds" "D:\Textures\lance_mro.dds" "D:\Textures\lance_n.dds" "D:\Tests\lance-combined" --layout mro --alpha-role unused --base-space auto --normal-encoding rgb
 
 | 布局 | R | G | B | A |
 | --- | --- | --- | --- | --- |
@@ -26,7 +26,7 @@
 
 在已解压包的根目录执行（把示例档案名和模型路径改成实际值）：
 
-    .\Tools\Inspect-Mo2Materials.ps1 -Instance '.\SkyrimMO2' -Profile 'My Profile' -Nif 'meshes\Royal Lance\Royal Lance.nif' -MaterialReport
+    .\Tools\Inspect-Mo2Materials.ps1 -Instance 'E:\SkyrimMO2' -Profile 'My Profile' -Nif 'meshes\Royal Lance\Royal Lance.nif' -MaterialReport
 
 报告按 NIF 形状块列出底色、法线、立方图、遮罩和自发光槽，给出按指定 MO2 档案推算的松散文件胜出者及被覆盖文件。对于可读取的 DDS，还列出分辨率、mip 数、显式 sRGB 标记、Alpha 存储与角色提示。旧 DDS 的底色传递函数和 RMAOS 的 Alpha 含义不会仅凭文件格式推断；核对材质的 BaseColorSpace、RmaosMode 和 RmaosAlphaOverride。
 

@@ -1,3 +1,4 @@
+#include "../src/PackedStem.h"
 #include "../src/NifMaterialReload.h"
 
 #include <algorithm>
@@ -17,10 +18,11 @@ namespace
     {
         std::transform(path.begin(), path.end(), path.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (path.ends_with("_height_mro.dds")) return "MRO + height";
-        if (path.ends_with("_mro.dds")) return "MRO";
-        if (path.ends_with("_orm.dds")) return "ORM";
-        if (path.ends_with("_rmaos.dds")) return "RMAOS";
+        const auto stem = NativePbr::PackedStem(path);
+        if (stem.ends_with("_height_mro")) return "MRO + height";
+        if (stem.ends_with("_mro")) return "MRO";
+        if (stem.ends_with("_orm")) return "ORM";
+        if (stem.ends_with("_rmaos")) return "RMAOS";
         return {};
     }
 

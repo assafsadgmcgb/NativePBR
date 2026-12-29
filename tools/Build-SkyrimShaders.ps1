@@ -1,11 +1,14 @@
 param(
-    [Parameter(Mandatory)][string]$ShaderArchive,
+    [Parameter(Mandatory, ParameterSetName='Archive')][string]$ShaderArchive,
+    [Parameter(Mandatory, ParameterSetName='Reference')][string]$ReferenceShaderDirectory,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/staging/SKSE/Plugins/NativePBR'),
+    [Parameter(ParameterSetName='Archive')][switch]$VerifyStaged,
     [switch]$Basic,
     [switch]$Dry
 )
 
 $ErrorActionPreference = 'Stop'
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $project = Split-Path $PSScriptRoot
 $sourceRoot = Join-Path $project 'vendor/aers/Lighting'
 $variantWork = if ($Basic) { 'build/skyrim-basic' } elseif ($Dry) { 'build/skyrim-dry' } else { 'build/skyrim' }
@@ -65,7 +68,7 @@ $source = Replace-Unique $source '    PS_OUTPUT output;' @'
     const uint4 pbrState = NativePbrMaterialState.Load(0);
     const bool hasPbrState = pbrState.x == 0x4E504252;
     const uint pbrFlags = hasPbrState ? pbrState.z : 0;
-    const uint namedLayout = hasPbrState ? pbrState.y : 0;
+    const uint namedLayout = hasPbrState ? (pbrState.y & 255u) : 0;
 '@
 $source = Replace-Unique $source '    float2 v_TexCoords = input.TexCoords.xy;' @'
     float2 v_TexCoords = input.TexCoords.xy;
@@ -113,7 +116,7 @@ $source = Replace-Unique $source '    float3 v_DiffuseAccumulator = 0;' @'
             baseColor = PbrDecodeSrgb(baseColor);
         }
         v_OutDiffuse = ShadeSkyrimPbr(baseColor, input.VertexColor.rgb, orm, v_CommonSpaceNormal.xyz, v_ViewDirectionVec,
-            v_CommonSpaceVertexPos, reflection, meshNormal,
+            v_CommonSpaceVertexPos, input.ProjVertexPos.xy, v_MotionVector, reflection, meshNormal,
             normalDx, normalDy, v_TexCoords.xy, dot(v_Normal.xyz, v_Normal.xyz), pbrShadows, v_TotalLightCount, pbrShadowCount, pbrBasis, specularMask, pbrState, pbrFlags);
     } else {
     float3 v_DiffuseAccumulator = 0;
@@ -126,7 +129,8 @@ $source = $source.Replace('TexDiffuseSampler.Sample(DiffuseSampler, v_TexCoords.
 $source = $source.Replace('TexNormalSampler.Sample(NormalSampler, v_TexCoords.xy)', 'SampleLiveNormal(v_TexCoords.xy, pbrFlags)')
 $source = Replace-Unique $source '    float4 v_Diffuse = SampleLiveDiffuse(v_TexCoords.xy, pbrFlags).xyzw;' @'
     float4 v_Diffuse = SampleLiveDiffuse(v_TexCoords.xy, pbrFlags).xyzw;
-#if defined(DO_ALPHA_TEST)
+#if !defined(NATIVEPBR_BASIC)
+    // Coverage follows the mesh UV for both alpha blending and cutouts.
     [branch] if (PbrAdvancedFeatures && (pbrFlags & HeightMask) != 0)
         v_Diffuse.a = SampleLiveDiffuse(input.TexCoords.xy, pbrFlags).a;
 #endif
@@ -136,16 +140,10 @@ $source = Replace-Unique $source '    float v_HasEnvMapMask = EnvmapData.y;' '  
 $source = Replace-Unique $source '    float3 v_ReflectionVec = 2 * dot(v_CommonSpaceNormal.xyz, v_ViewDirectionVec.xyz) * v_CommonSpaceNormal.xyz - v_ViewDirectionVec.xyz;' ''
 $source = Replace-Unique $source '    float3 v_EnvMapColor = TexEnvSampler.Sample(EnvSampler, v_ReflectionVec.xyz).xyz * v_EnvMapIntensity;' '    float3 v_EnvMapColor = SampleLiveEnvironment(reflection, pbrFlags) * v_EnvMapIntensity;'
 $source = Replace-Unique $source '    float3 v_OutDiffuse = v_DiffuseAccumulator.xyz * v_Diffuse.xyz * v_VertexColor.xyz;' '    v_OutDiffuse = v_DiffuseAccumulator.xyz * v_Diffuse.xyz * v_VertexColor.xyz;'
-$source = Replace-Unique $source '    float FirstPerson = ' ("    }" + [Environment]::NewLine + $motion.Value + '    float FirstPerson = ')
+$source = Replace-Unique $source '    bool usePbr = true;' ($motion.Value + '    bool usePbr = true;')
+$source = Replace-Unique $source '    float FirstPerson = ' ("    }" + [Environment]::NewLine + '    float FirstPerson = ')
 $source = Replace-Unique $source 'input.FogParam.xyz, v_FogAmount)' 'input.FogParam.xyz, input.FogParam.w)'
 [IO.File]::WriteAllText((Join-Path $buildDirectory 'Lighting-pbr.ps.hlsl'), $source)
-
-$bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ShaderArchive).ProviderPath)
-if ($bytes.Length -lt 128 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 3) -ne 'BSA') {
-    throw 'Expected an original Skyrim SE Shaders.bsa archive.'
-}
-$encoding = [Text.Encoding]::Latin1
-$byteText = $encoding.GetString($bytes)
 
 function Read-Signature([byte[]]$Container, [string]$SignatureName) {
     $count = [BitConverter]::ToUInt32($Container, 28)
@@ -182,55 +180,85 @@ $flags = [ordered]@{
 }
 $supportedFlags = 0
 foreach ($flag in $flags.Values) { $supportedFlags = $supportedFlags -bor $flag }
-$tag = [regex]::Escape($encoding.GetString([BitConverter]::GetBytes([uint32]0x11223344)))
 $techniques = @{}
-foreach ($record in [regex]::Matches($byteText, $tag + '(?s:(?=.{76}DXBC))')) {
-    $header = $record.Index
-    $technique = [BitConverter]::ToInt32($bytes, $header + 8)
-    if (($technique -band (-bnot $supportedFlags)) -ne 0x01000000 -or $header + 108 -gt $bytes.Length -or
-        [BitConverter]::ToUInt32($bytes, $header + 4) -ne [BitConverter]::ToUInt32($bytes, $header + 104)) {
-        continue
+if ($ReferenceShaderDirectory) {
+    foreach ($line in Get-Content -LiteralPath (Join-Path $ReferenceShaderDirectory 'techniques.txt')) {
+        if ($line -cnotmatch '^([0-9a-f]{8}) ([0-9a-f]{32})$') { throw "Invalid reference mapping: $line" }
+        $technique = [Convert]::ToInt32($Matches[1], 16)
+        if (($technique -band (-bnot $supportedFlags)) -ne 0x01000000 -or $techniques.ContainsKey($technique)) {
+            throw "Unexpected reference technique: $line"
+        }
+        $techniques[$technique] = $Matches[2]
     }
-    if ($techniques.ContainsKey($technique)) { $techniques[$technique] = $null }
-    else { $techniques[$technique] = $header + 80 }
+    if ($techniques.Count -ne 96) { throw 'Expected the 96 mappings from a validated Lighting shader pack.' }
+} else {
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ShaderArchive).ProviderPath)
+    if ($bytes.Length -lt 128 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 3) -ne 'BSA') {
+        throw 'Expected an original Skyrim SE Shaders.bsa archive.'
+    }
+    $encoding = [Text.Encoding]::Latin1
+    $byteText = $encoding.GetString($bytes)
+    $tag = [regex]::Escape($encoding.GetString([BitConverter]::GetBytes([uint32]0x11223344)))
+    foreach ($record in [regex]::Matches($byteText, $tag + '(?s:(?=.{76}DXBC))')) {
+        $header = $record.Index
+        $technique = [BitConverter]::ToInt32($bytes, $header + 8)
+        if (($technique -band (-bnot $supportedFlags)) -ne 0x01000000 -or $header + 108 -gt $bytes.Length -or
+            [BitConverter]::ToUInt32($bytes, $header + 4) -ne [BitConverter]::ToUInt32($bytes, $header + 104)) {
+            continue
+        }
+        if ($techniques.ContainsKey($technique)) { $techniques[$technique] = $null }
+        else { $techniques[$technique] = $header + 80 }
+    }
 }
 $validated = [Collections.Generic.List[IO.FileInfo]]::new()
 $techniqueManifest = [Collections.Generic.List[string]]::new()
+$compilerScript = Join-Path $PSScriptRoot 'Compile-Shader.ps1'
+if ($VerifyStaged) { & $compilerScript -LoadCompilerOnly }
 foreach ($technique in ($techniques.Keys | Sort-Object)) {
-    $offset = $techniques[$technique]
-    if ($null -eq $offset) { continue }
-    $length = [BitConverter]::ToInt32($bytes, $offset + 24)
-    if ($length -lt 32 -or $length -gt $bytes.Length - $offset) {
-        throw 'Invalid DXBC length in shader archive.'
+    if ($ReferenceShaderDirectory) {
+        $shaderId = $techniques[$technique]
+        $original = [IO.File]::ReadAllBytes((Join-Path $ReferenceShaderDirectory "$shaderId.cso"))
+    } else {
+        $offset = $techniques[$technique]
+        if ($null -eq $offset) { continue }
+        $length = [BitConverter]::ToInt32($bytes, $offset + 24)
+        if ($length -lt 32 -or $length -gt $bytes.Length - $offset) {
+            throw 'Invalid DXBC length in shader archive.'
+        }
+        $original = [byte[]]::new($length)
+        [Array]::Copy($bytes, $offset, $original, 0, $length)
+        $shaderId = [Convert]::ToHexString($original[4..19]).ToLowerInvariant()
     }
-    $original = [byte[]]::new($length)
-    [Array]::Copy($bytes, $offset, $original, 0, $length)
-    $shaderId = [Convert]::ToHexString($original[4..19]).ToLowerInvariant()
     # Other passes in the archive reuse these IDs. The Lighting pass writes
     # scene color, motion vectors and normals, so single-target passes are not candidates.
     if (@(Read-Signature $original 'OSGN').Count -ne 3) {
         Write-Verbose ('Excluded {0:x8} ({1}): not a three-target Lighting pass.' -f $technique, $shaderId)
         continue
     }
-    $file = Join-Path $buildDirectory ('{0:x8}.hlsl' -f $technique)
-    $wrapper = @('#define PIXELSHADER', '#define ENVMAP')
-    if ($Basic) { $wrapper += '#define NATIVEPBR_BASIC' }
-    if ($Dry) { $wrapper += '#define NATIVEPBR_DRY' }
-    foreach ($flag in $flags.Keys) {
-        if ($technique -band $flags[$flag]) {
-            $wrapper += "#define $flag"
+    if ($VerifyStaged) {
+        $temporary = Join-Path $OutputDirectory "$shaderId.cso"
+        if (!(Test-Path -LiteralPath $temporary -PathType Leaf)) { continue }
+    } else {
+        $file = Join-Path $buildDirectory ('{0:x8}.hlsl' -f $technique)
+        $wrapper = @('#define PIXELSHADER', '#define ENVMAP')
+        if ($Basic) { $wrapper += '#define NATIVEPBR_BASIC' }
+        if ($Dry) { $wrapper += '#define NATIVEPBR_DRY' }
+        foreach ($flag in $flags.Keys) {
+            if ($technique -band $flags[$flag]) {
+                $wrapper += "#define $flag"
+            }
         }
+        $wrapper += @(
+            '#include "../../shaders/NativePBR.hlsli"',
+            '#include "../../vendor/aers/Lighting/include/Defines.h"',
+            '#include "../../vendor/aers/Lighting/include/InputOutput.h"',
+            '#include "../../vendor/aers/Lighting/include/ConstantBuffers.h"',
+            '#include "Lighting-pbr.ps.hlsl"'
+        )
+        [IO.File]::WriteAllLines($file, $wrapper)
+        $temporary = Join-Path $buildDirectory "$shaderId.cso"
+        & $compilerScript -Source $file -EntryPoint PSMain -Output $temporary | Out-Null
     }
-    $wrapper += @(
-        '#include "../../shaders/NativePBR.hlsli"',
-        '#include "../../vendor/aers/Lighting/include/Defines.h"',
-        '#include "../../vendor/aers/Lighting/include/InputOutput.h"',
-        '#include "../../vendor/aers/Lighting/include/ConstantBuffers.h"',
-        '#include "Lighting-pbr.ps.hlsl"'
-    )
-    [IO.File]::WriteAllLines($file, $wrapper)
-    $temporary = Join-Path $buildDirectory "$shaderId.cso"
-    & (Join-Path $PSScriptRoot 'Compile-Shader.ps1') -Source $file -EntryPoint PSMain -Output $temporary | Out-Null
     $compiled = [IO.File]::ReadAllBytes($temporary)
     $compatible = $true
     foreach ($signature in @('ISGN', 'OSGN')) {
@@ -257,6 +285,7 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
         'dcl_resource_texture2d (float,float,float,float) t124'
         'dcl_resource_texturecube (float,float,float,float) t125'
         'dcl_resource_texture2d (float,float,float,float) t126'
+        'dcl_resource_texture2d (float,float,float,float) t127'
         'dcl_resource_texturecube (float,float,float,float) t121'
         'dcl_resource_texturecube (float,float,float,float) t120'
     )
@@ -270,7 +299,18 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
             'dcl_resource_buffer (float,float,float,float) t119'
         )
     }
-    if (Compare-Object ($originalBindings + $nativePbrBindings) $compiledBindings) {
+    $expectedBindings = if ($ReferenceShaderDirectory) { $originalBindings } else { $originalBindings + $nativePbrBindings }
+    $lampBindings = @('dcl_constantbuffer CB13[348], dynamicIndexed',
+        'dcl_resource_texture2d (float,float,float,float) t33',
+        'dcl_resource_buffer (float,float,float,float) t34',
+        'dcl_resource_texture2darray (float,float,float,float) t35')
+    $expectedBindings = @($expectedBindings + $lampBindings | Select-Object -Unique)
+    $expectedBindings = @($expectedBindings + 'dcl_resource_texture2d (float,float,float,float) t127' | Select-Object -Unique)
+    $expectedBindings = @($expectedBindings + 'dcl_resource_texturecube (float,float,float,float) t106' | Select-Object -Unique)
+    foreach ($slot in 103,104,105) {
+        $expectedBindings = @($expectedBindings + "dcl_resource_texture2d (float,float,float,float) t$slot" | Select-Object -Unique)
+    }
+    if (Compare-Object $expectedBindings $compiledBindings -CaseSensitive) {
         Write-Warning ('Skipped {0:x8} because its D3D11 resource declarations differ.' -f $technique)
         $compatible = $false
     }
@@ -280,8 +320,15 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
         '{0:x8} {1}' -f $technique, $shaderId
     }
 }
-if ($validated.Count -eq 0) {
-    throw 'No tested Skyrim pixel shader variants passed the signature check.'
+if ($validated.Count -ne 96) {
+    throw "Expected all 96 Lighting variants to pass the interface check. Passed $($validated.Count)."
+}
+if ($VerifyStaged) {
+    if (Compare-Object (Get-Content -LiteralPath (Join-Path $OutputDirectory 'techniques.txt')) $techniqueManifest) {
+        throw 'Staged mappings differ from the Skyrim archive.'
+    }
+    "Verified all $($validated.Count) staged Lighting variants against the Skyrim archive."
+    return
 }
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $manifest = Join-Path $OutputDirectory 'generated-shaders.txt'

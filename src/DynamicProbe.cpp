@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace NativePbr
@@ -120,7 +122,6 @@ namespace NativePbr
             IDXGISwapChain* swap = nullptr;
             const void* renderer = nullptr;
             ID3D11DeviceContext* immediate = nullptr;
-            PresentCall present = nullptr;
             LogFunction log = nullptr;
             ComPtr<ID3D11DeviceContext1> work, immediate1;
             ComPtr<ID3D11ComputeShader> capture, summarize, prefilter;
@@ -155,10 +156,26 @@ namespace NativePbr
             char readbackPhase[24]{};
         };
         Probe probe;
+        std::mutex probeMutex;
+        std::unordered_map<void**, PresentCall> presentCallbacks;
+        std::atomic_bool probeAvailable{};
         std::atomic<unsigned> requestedHistoryEpoch{0};
         LogFunction probeLog = nullptr;
         PatchFunction patchPresent = nullptr;
-        bool installAttempted = false;
+        IDXGISwapChain* attemptedChain = nullptr;
+        ID3D11DeviceContext* attemptedContext = nullptr;
+        ULONGLONG nextAttachAttempt = 0;
+
+        PresentCall KnownPresent(void** table)
+        {
+            const auto found = presentCallbacks.find(table);
+            if (found != presentCallbacks.end()) return found->second;
+            // An interop component may copy an already-patched table.
+            if (presentCallbacks.empty()) return nullptr;
+            const auto known = presentCallbacks.begin()->second;
+            return std::all_of(presentCallbacks.begin(), presentCallbacks.end(),
+                [known](const auto& entry) { return entry.second == known; }) ? known : nullptr;
+        }
 
         template<class T>
         T Field(const void* base, std::size_t offset)
@@ -533,78 +550,88 @@ namespace NativePbr
             return {currentHour, currentDays, std::isfinite(currentHour) && std::isfinite(currentDays)};
         }
 
-        HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain, UINT interval, UINT flags)
+        void UpdateProbeOnPresent()
         {
-            if (chain == probe.swap && !(flags & DXGI_PRESENT_TEST)) {
-                CheckProbeHistory();
-                probe.comparedCameraThisFrame = false;
-                const auto now = GetTickCount64();
-                const auto duration = ProbeTransitionMilliseconds();
-                const bool requested = DynamicProbeRequested();
-                if (duration > 0 && probe.switchTime) {
-                    const float delta = float(now - probe.switchTime) / float(duration);
-                    probe.switchAmount = std::clamp(probe.switchAmount + (requested ? delta : -delta), 0.f, 1.f);
-                } else {
-                    probe.switchAmount = requested ? 1.f : 0.f;
-                }
-                probe.switchTime = now;
-                if (!requested) {
-                    probe.input = {};
-                    probe.pending = {};
-                    probe.nextUpdate = 0;
-                    probe.previousTime = {};
-                    if (probe.switchAmount == 0.f || (probe.updated && MaterialPreviewBypassed())) {
-                        probe.updated = 0;
-                        probe.probeReadbackDone.Reset();
-                    }
-                    return probe.present(chain, interval, flags);
-                }
-                CheckProbeReadback();
-                auto input = std::move(probe.input);
-                const auto* player = CurrentPlayer();
-                const auto* cell = player ? Field<const void*>(player, parentCellOffset) : nullptr;
-                const auto position = player ? Field<Position>(player, playerPositionOffset) : Position{};
-                const bool moved = player && MovementSquared(probe.historyOrigin, position) > historyRadius * historyRadius;
-                const SceneKey current{cell, Field<ID3D11ShaderResourceView*>(probe.renderer, mainSrv),
-                    Field<ID3D11ShaderResourceView*>(probe.renderer, mainDepthSrv)};
-                const auto gameTime = ReadGameTime();
-                const float tolerance = 0.04f + 0.0001f * float(now - probe.lastPresent);
-                const bool timeJump = probe.previousTime.valid && gameTime.valid &&
-                    (std::abs(std::remainder(gameTime.hour - probe.previousTime.hour, 24.f)) > tolerance ||
-                        std::abs(gameTime.days - probe.previousTime.days) * 24.f > tolerance);
-                probe.previousTime = gameTime;
-                probe.lastPresent = now;
-                if (timeJump || (probe.updated && (moved || probe.publishedScene != current ||
-                    now - probe.updated > maxPublishedAge))) {
+            CheckProbeHistory();
+            probe.comparedCameraThisFrame = false;
+            const auto now = GetTickCount64();
+            const auto duration = ProbeTransitionMilliseconds();
+            const bool requested = DynamicProbeRequested();
+            if (duration > 0 && probe.switchTime) {
+                const float delta = float(now - probe.switchTime) / float(duration);
+                probe.switchAmount = std::clamp(probe.switchAmount + (requested ? delta : -delta), 0.f, 1.f);
+            } else {
+                probe.switchAmount = requested ? 1.f : 0.f;
+            }
+            probe.switchTime = now;
+            if (!requested) {
+                probe.input = {};
+                probe.pending = {};
+                probe.nextUpdate = 0;
+                probe.previousTime = {};
+                if (probe.switchAmount == 0.f || (probe.updated && MaterialPreviewBypassed())) {
                     probe.updated = 0;
-                    probe.nextUpdate = 0;
+                    probe.probeReadbackDone.Reset();
                 }
-                if (probe.pending.nextMip && (timeJump || moved || (!probe.pending.reset && !probe.updated) ||
-                    probe.pending.scene != current ||
-                    now - probe.pending.started > maxPendingAge)) {
-                    probe.pending = {};
-                    probe.nextUpdate = 0;
-                }
-                if (probe.pending.nextMip) {
-                    FilterPending(now);
-                } else if (current.cell && input.frame && input.color.Get() == current.color &&
-                    input.depth.Get() == current.depth && now >= probe.nextUpdate) {
-                    const bool reset = !probe.updated;
-                    probe.nextUpdate = now + ProbeCaptureMilliseconds();
-                    // Decay in real time so a different capture interval does not change persistence.
-                    // Translation invalidates screen-derived directions faster than standing still.
-                    const float seconds = reset ? 0.f : float(now - probe.previousCaptureTime) * 0.001f;
-                    const float travel = reset ? 0.f : std::sqrt(MovementSquared(probe.previousCapturePosition, position));
-                    const float retention = reset ? 0.f : std::exp(-0.204f * seconds - travel / 128.f);
-                    if (Capture(input, reset, retention)) {
-                        probe.previousCaptureTime = now;
-                        probe.previousCapturePosition = position;
-                        if (reset) probe.historyOrigin = position;
-                        probe.pending = {current, now, 1, reset};
-                    }
+                return;
+            }
+            CheckProbeReadback();
+            auto input = std::move(probe.input);
+            const auto* player = CurrentPlayer();
+            const auto* cell = player ? Field<const void*>(player, parentCellOffset) : nullptr;
+            const auto position = player ? Field<Position>(player, playerPositionOffset) : Position{};
+            const bool moved = player && MovementSquared(probe.historyOrigin, position) > historyRadius * historyRadius;
+            const SceneKey current{cell, Field<ID3D11ShaderResourceView*>(probe.renderer, mainSrv),
+                Field<ID3D11ShaderResourceView*>(probe.renderer, mainDepthSrv)};
+            const auto gameTime = ReadGameTime();
+            const float tolerance = 0.04f + 0.0001f * float(now - probe.lastPresent);
+            const bool timeJump = probe.previousTime.valid && gameTime.valid &&
+                (std::abs(std::remainder(gameTime.hour - probe.previousTime.hour, 24.f)) > tolerance ||
+                    std::abs(gameTime.days - probe.previousTime.days) * 24.f > tolerance);
+            probe.previousTime = gameTime;
+            probe.lastPresent = now;
+            if (timeJump || (probe.updated && (moved || probe.publishedScene != current ||
+                now - probe.updated > maxPublishedAge))) {
+                probe.updated = 0;
+                probe.nextUpdate = 0;
+            }
+            if (probe.pending.nextMip && (timeJump || moved || (!probe.pending.reset && !probe.updated) ||
+                probe.pending.scene != current ||
+                now - probe.pending.started > maxPendingAge)) {
+                probe.pending = {};
+                probe.nextUpdate = 0;
+            }
+            if (probe.pending.nextMip) {
+                FilterPending(now);
+            } else if (current.cell && input.frame && input.color.Get() == current.color &&
+                input.depth.Get() == current.depth && now >= probe.nextUpdate) {
+                const bool reset = !probe.updated;
+                probe.nextUpdate = now + ProbeCaptureMilliseconds();
+                // Decay in real time so a different capture interval does not change persistence.
+                // Translation invalidates screen-derived directions faster than standing still.
+                const float seconds = reset ? 0.f : float(now - probe.previousCaptureTime) * 0.001f;
+                const float travel = reset ? 0.f : std::sqrt(MovementSquared(probe.previousCapturePosition, position));
+                const float retention = reset ? 0.f : std::exp(-0.204f * seconds - travel / 128.f);
+                if (Capture(input, reset, retention)) {
+                    probe.previousCaptureTime = now;
+                    probe.previousCapturePosition = position;
+                    if (reset) probe.historyOrigin = position;
+                    probe.pending = {current, now, 1, reset};
                 }
             }
-            return probe.present(chain, interval, flags);
+        }
+
+        HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain, UINT interval, UINT flags)
+        {
+            PresentCall downstream{};
+            {
+                const std::lock_guard lock(probeMutex);
+                auto** table = *reinterpret_cast<void***>(chain);
+                downstream = KnownPresent(table);
+                if (!downstream) return E_UNEXPECTED;
+                if (chain == probe.swap && !(flags & DXGI_PRESENT_TEST)) UpdateProbeOnPresent();
+            }
+            return downstream(chain, interval, flags);
         }
 
         bool TextureDescription(ID3D11ShaderResourceView* view, D3D11_TEXTURE2D_DESC& desc, DXGI_FORMAT& format)
@@ -637,35 +664,65 @@ namespace NativePbr
 
     static void InstallDynamicProbe(IDXGISwapChain* chain, ID3D11DeviceContext* context, const void* renderer)
     {
-        installAttempted = true;
-        ComPtr<ID3D11Device> device;
-        context->GetDevice(&device);
-        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&probe.immediate1))) || !InitializeGpu(device.Get())) {
+        if (!chain) return;
+        const auto now = GetTickCount64();
+        if (chain == attemptedChain && context == attemptedContext && now < nextAttachAttempt) return;
+        attemptedChain = chain;
+        attemptedContext = context;
+        nextAttachAttempt = now + 2000;
+        probeAvailable.store(false, std::memory_order_relaxed);
+        const bool reuseResources = probe.immediate == context && probe.work;
+        if (reuseResources) {
+            probe.swap = nullptr;
+            InvalidateProbeHistory();
+        } else {
             probe = {};
-            probeLog("NativePBR dynamic probe: GPU initialization failed; using static reflection.\n");
-            return;
+        }
+        auto** table = *reinterpret_cast<void***>(chain);
+        if (!presentCallbacks.contains(table)) {
+            auto* previous = table[8];
+            const bool copied = previous == reinterpret_cast<void*>(&OnPresent);
+            const auto downstream = copied ? KnownPresent(table) : reinterpret_cast<PresentCall>(previous);
+            if (!downstream) return;
+            presentCallbacks.emplace(table, downstream);
+            if (!copied && !patchPresent(&table[8], previous, reinterpret_cast<void*>(&OnPresent))) {
+                presentCallbacks.erase(table);
+                probeLog("NativePBR dynamic probe: could not chain Present; using static reflection.\n");
+                return;
+            }
+        }
+        if (!reuseResources) {
+            ComPtr<ID3D11Device> device;
+            context->GetDevice(&device);
+            if (FAILED(context->QueryInterface(IID_PPV_ARGS(&probe.immediate1))) || !InitializeGpu(device.Get())) {
+                probe = {};
+                probeLog("NativePBR dynamic probe: GPU initialization failed; using static reflection.\n");
+                return;
+            }
         }
         probe.swap = chain;
         probe.renderer = renderer;
         probe.immediate = context;
         probe.log = probeLog;
-        auto** table = *reinterpret_cast<void***>(chain);
-        auto* previous = table[8];
-        probe.present = reinterpret_cast<PresentCall>(previous);
-        if (!patchPresent(&table[8], previous, reinterpret_cast<void*>(&OnPresent))) {
-            probe = {};
-            probeLog("NativePBR dynamic probe: could not chain Present; using static reflection.\n");
-            return;
-        }
+        nextAttachAttempt = 0;
+        probeAvailable.store(true, std::memory_order_relaxed);
         probeLog("NativePBR dynamic probe: experimental capture enabled.\n");
     }
 
     void ObserveDynamicProbeDraw(ID3D11DeviceContext* context, const void* renderer)
     {
         if (!patchPresent) return;
-        if (!installAttempted) {
-            auto* chain = Field<IDXGISwapChain*>(renderer, firstSwapChain);
-            if (!chain) return;
+        const std::lock_guard lock(probeMutex);
+        auto* chain = Field<IDXGISwapChain*>(renderer, firstSwapChain);
+        if (!chain) {
+            if (probe.immediate) {
+                probeAvailable.store(false, std::memory_order_relaxed);
+                probe = {};
+                attemptedChain = nullptr;
+            }
+            return;
+        }
+        if (chain != probe.swap || context != probe.immediate || renderer != probe.renderer) {
             InstallDynamicProbe(chain, context, renderer);
         }
         if (context != probe.immediate) return;
@@ -744,7 +801,9 @@ namespace NativePbr
     {
         opacity = 0.f;
         if (hitDistance) *hitDistance = nullptr;
-        if (context != probe.immediate) return nullptr;
+        if (!probeAvailable.load(std::memory_order_relaxed)) return nullptr;
+        const std::lock_guard lock(probeMutex);
+        if (!context || context != probe.immediate) return nullptr;
         CheckProbeHistory();
         if (!probe.updated ||
             (!DynamicProbeRequested() && MaterialPreviewBypassed())) return nullptr;

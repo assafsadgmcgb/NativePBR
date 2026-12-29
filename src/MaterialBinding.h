@@ -24,9 +24,11 @@ namespace NativePbr
     void TagReplacementShader(ID3D11PixelShader* shader);
     bool MaterialTraceEnabled();
     void TagOriginalShaderId(ID3D11PixelShader* shader, const unsigned char* id);
+    bool HasLampLightContract(ID3D11PixelShader* shader, std::uint32_t technique, bool* screenOnly=nullptr);
     bool OriginalShaderIdMatches(ID3D11PixelShader* shader, const unsigned char* id);
     bool HasReplacementTechnique(std::uint32_t technique);
     bool CanReplaceTechnique(std::uint32_t technique, ID3D11PixelShader* shader);
+    bool CanRouteLampOverlay(std::uint32_t technique, ID3D11PixelShader* record, ID3D11PixelShader* bound);
     bool CanRouteLamplighterMaterial(std::uint32_t technique, ID3D11PixelShader* shader);
     enum class ShaderVariant : std::uint32_t { advanced, basic, dry };
     ID3D11PixelShader* ShaderForTechnique(ID3D11Device* device, std::uint32_t technique,

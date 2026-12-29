@@ -49,22 +49,29 @@ inline std::string_view Name(Bytes b,std::uint32_t p,std::size_t firstName) {
     if (!end) return {};
     return {s,static_cast<std::size_t>(static_cast<const char*>(end)-s)};
 }
-inline bool SameSignature(Bytes provider, Bytes replacement, bool input) {
+inline bool SameSemantic(std::string_view a, std::string_view b) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; };
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) if (lower(a[i]) != lower(b[i])) return false;
+    return true;
+}
+inline bool SameSignature(Bytes provider, Bytes replacement, bool input, bool lamplighter = true, bool fixedCount = true) {
     const auto name=input?"ISGN":"OSGN";
     const auto a=Chunk(provider,name), b=Chunk(replacement,name);
     const auto count=U32(a,0);
-    if (count!=(input?14u:3u) || count!=U32(b,0) || U32(a,4)!=8 || U32(b,4)!=8) return false;
+    if (!count || count>32 || (lamplighter && fixedCount && count!=(input?14u:3u)) || count!=U32(b,0) || U32(a,4)!=8 || U32(b,4)!=8) return false;
     const std::size_t rowsEnd=8+count*24;
     if (a.size()<rowsEnd || b.size()<rowsEnd) return false;
     for (std::size_t p=8;p<rowsEnd;p+=24) {
         const auto sa=Name(a,U32(a,p),rowsEnd), sb=Name(b,U32(b,p),rowsEnd);
-        if (sa.empty() || sa!=sb) return false;
+        if (sa.empty() || !SameSemantic(sa, sb)) return false;
         // Semantic index, system value, component type and register must match.
         if (std::memcmp(a.data()+p+4,b.data()+p+4,16)!=0 || a[p+20]!=b[p+20]) return false;
         // Replacement input may consume fewer lanes (e.g. unused SV_POSITION) but never more.
-        if (input ? (b[p+21] & ~a[p+21])!=0 : (b[p+21]!=a[p+21])) return false;
+        if (input ? (lamplighter && (b[p+21] & ~a[p+21])!=0) : (b[p+21]!=a[p+21])) return false;
     }
     return true;
 }
+inline bool MatchingIo(Bytes a,Bytes b) { return SameSignature(a,b,true,false) && SameSignature(a,b,false,false); }
 inline bool SameIo(Bytes a,Bytes b) { return SameSignature(a,b,true) && SameSignature(a,b,false); }
 }

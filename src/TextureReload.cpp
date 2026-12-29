@@ -447,16 +447,44 @@ namespace NativePbr
             std::vector<TextureView> views;
         };
 
+        char PathCharacter(char value)
+        {
+            if (value == '/') return '\\';
+            return value >= 'A' && value <= 'Z' ? static_cast<char>(value + 'a' - 'A') : value;
+        }
+
+        bool StartsPath(std::string_view path, std::string_view prefix)
+        {
+            return path.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), path.begin(),
+                [](char left, char right) { return left == PathCharacter(right); });
+        }
+
         struct PathHash
         {
             using is_transparent = void;
-            std::size_t operator()(std::string_view value) const { return std::hash<std::string_view>{}(value); }
+            std::size_t operator()(std::string_view value) const {
+                std::size_t hash = 14695981039346656037ull;
+                for (char c : value) {
+                    hash ^= static_cast<unsigned char>(PathCharacter(c));
+                    hash *= 1099511628211ull;
+                }
+                return hash;
+            }
+        };
+
+        struct PathEqual
+        {
+            using is_transparent = void;
+            bool operator()(std::string_view left, std::string_view right) const {
+                return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                    [](char a, char b) { return PathCharacter(a) == PathCharacter(b); });
+            }
         };
 
         struct Cache
         {
             std::mutex mutex;
-            std::unordered_map<std::string, std::shared_ptr<WatchedTexture>, PathHash, std::equal_to<>> textures;
+            std::unordered_map<std::string, std::shared_ptr<WatchedTexture>, PathHash, PathEqual> textures;
             ULONGLONG started;
             ULONGLONG nextPoll = 0;
             bool polling = false;
@@ -556,24 +584,31 @@ namespace NativePbr
 
     ComPtr<ID3D11ShaderResourceView> ReloadTexture(ID3D11Device* device, std::string_view texturePath,
         DXGI_FORMAT originalFormat, TextureColorSpace colorSpace, bool cube, bool loadOnFirstUse,
-        bool* loadedFromGameResource, MissingTexturePolicy missing)
+        bool* loadedFromGameResource, MissingTexturePolicy missing, bool immediateNamedMask)
     {
         if (loadedFromGameResource) *loadedFromGameResource = false;
-        if (!device || texturePath.empty()) return {};
+        if (!device || texturePath.empty() || texturePath.size() > 2048) return {};
+        auto keyPath = texturePath;
+        if (StartsPath(keyPath, "data\\")) {
+            keyPath.remove_prefix(5);
+            if (!StartsPath(keyPath, "textures\\")) return {};
+        }
+        if (StartsPath(keyPath, "textures\\")) keyPath.remove_prefix(9);
+        if (keyPath.empty()) return {};
         auto& cache = TextureCache();
         const ViewKey key{ device, originalFormat, colorSpace, cube, missing };
         const auto matches = [&](const TextureView& view) { return view.key == key; };
         std::shared_ptr<WatchedTexture> file;
         std::shared_ptr<FileBytes> contents;
         std::uint64_t revision = 0;
-        bool tryMountedResource = false;
+        bool tryMountedResource = false, readFromArchive = false;
         {
             std::lock_guard lock(cache.mutex);
-            auto it = cache.textures.find(texturePath);
+            auto it = cache.textures.find(keyPath);
             if (it == cache.textures.end()) {
                 auto watch = std::make_shared<WatchedTexture>();
                 watch->path = TexturePath(texturePath);
-                it = cache.textures.emplace(texturePath, std::move(watch)).first;
+                it = cache.textures.emplace(keyPath, std::move(watch)).first;
             }
             file = it->second;
             file->lastUse = GetTickCount64();
@@ -591,7 +626,7 @@ namespace NativePbr
                 contents = file->contents;
                 revision = file->revision;
                 view->attempted = revision;
-            } else if (loadedFromGameResource && resourceGameBase && file->observed && !file->lastObserved &&
+            } else if (loadedFromGameResource && resourceGameBase && ((immediateNamedMask && !view->current) || (file->observed && !file->lastObserved)) &&
                 !view->resourceAttempted) {
                 view->resourceAttempted = true;
                 tryMountedResource = true;
@@ -601,14 +636,18 @@ namespace NativePbr
             }
         }
 
-        if (tryMountedResource) contents = ReadMountedResource(file->path);
+        if (tryMountedResource) {
+            const auto loose = immediateNamedMask ? Stat(file->path) : std::optional<Stamp>{};
+            if (loose) contents = ReadFileContents(file->path,*loose);
+            if (!contents) { contents = ReadMountedResource(file->path); readFromArchive = true; }
+        }
         auto replacement = contents ? CreateView(device, *contents, originalFormat, colorSpace, cube) : ComPtr<ID3D11ShaderResourceView>{};
         std::lock_guard lock(cache.mutex);
         auto view = std::find_if(file->views.begin(), file->views.end(), matches);
         if ((replacement || missing == MissingTexturePolicy::useFallback) &&
-            (tryMountedResource ? !file->lastObserved : view->attempted == revision)) {
+            (tryMountedResource ? !view->current : view->attempted == revision)) {
             view->current = std::move(replacement);
-            view->fromResource = tryMountedResource && view->current.Get();
+            view->fromResource = readFromArchive && view->current.Get();
         }
         if (!tryMountedResource && file->revision == revision && std::all_of(file->views.begin(), file->views.end(),
                 [revision](const TextureView& entry) { return entry.attempted == revision; })) {

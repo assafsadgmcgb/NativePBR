@@ -1,3 +1,4 @@
+#include "../src/PackedStem.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -30,6 +31,8 @@ namespace NativePbr
         constexpr std::uintptr_t playerRva = 0x2f26ef8; // SE 1.5.97, Address Library 517014
         constexpr std::uintptr_t skyGetterRva = 0x177790; // SE 1.5.97, Address Library 13789
         constexpr char iniPath[] = "Data/SKSE/Plugins/NativePBR.ini";
+        enum class EnbStartupMode { unknown, absent, immediate, preserving };
+        std::atomic<EnbStartupMode> enbStartupMode{EnbStartupMode::unknown};
         constexpr char materialDirectory[] = "Data/SKSE/Plugins/NativePBR/Materials";
 
         struct Control
@@ -57,13 +60,14 @@ namespace NativePbr
             Control{"MicroShadows", "直射光微阴影", 0.f, 0.f, 1.f, "用材质 AO 近似直射光下凹处的微阴影。"},
             Control{"VertexAO", "顶点遮蔽强度", 1.f, 0.f, 1.f, "烘焙在顶点色中的遮蔽强度，0 移除暗部并保留色相。"},
             Control{"IndirectShadow", "间接光阴影", 0.f, 0.f, 1.f, "使用方向光阴影适度压低环境光和反射。"},
-            Control{"PointEmitterRadius", "点灯发光半径", 0.f, 0.f, 32.f, "世界单位。0 保留旧点光高光，半径独立于灯光衰减范围。"},
+            Control{"PointEmitterRadius", "点灯发光半径", 2.f, 0.f, 32.f, "世界单位。0 保留旧点光高光，半径独立于灯光衰减范围。"},
             Control{"AOCavityFill", "深凹处间接光保留", 0.12f, 0.f, 0.5f, "仅影响命名 PBR 材质。0 按贴图原值遮蔽。"},
             Control{"LegacyCubeMipBias", "旧立方图模糊偏移", 0.f, -2.f, 2.f, "仅影响旧 LDR 立方图的镜面采样。"},
-            Control{"SpecularAA", "镜面抗闪烁强度", 1.f, 0.f, 2.f, "调整命名 PBR 材质的法线方差过滤，1 为原强度。"},
+            Control{"SpecularAA", "镜面抗闪烁强度", 1.15f, 0.f, 2.f, "调整命名 PBR 材质的法线方差过滤，1 为原强度。"},
             Control{"ColoredMetalDirectCalibration", "有色金属直射能量校准", 0.f, 0.f, 1.f, "实验选项。使用运行时 DFG 与平均菲涅耳校准有色金属直射镜面能量。"},
-            Control{"ContinuousPointEmitter", "连续点灯高光", 0.f, 0.f, 1.f, "实验选项。有限半径由零增加时平滑衔接原灯光高光。"},
-            Control{"PreserveHighlightHue", "最终限幅保留高光颜色", 0.f, 0.f, 1.f, "超出最终输出上限时按相同比例缩放 RGB 通道。"},
+            Control{"ContinuousPointEmitter", "连续点灯高光", 1.f, 0.f, 1.f, "实验选项。有限半径由零增加时平滑衔接原灯光高光。"},
+            Control{"PreserveHighlightHue", "最终限幅保留高光颜色", 1.f, 0.f, 1.f, "超出最终输出上限时按相同比例缩放 RGB 通道。"},
+            Control{"DarkMetalReflection", "暗处金属反射", 0.65f, 0.f, 1.f, "控制低照度下的金属反射补偿。0 关闭补偿，环境变亮时自动淡出。"},
         };
         constexpr std::array probeControls{
             Control{"SpecularWeight", "动态镜面混合强度", 1.f, 0.f, 1.f, "已采集方向与静态环境贴图混合，0 使用静态路径。"},
@@ -116,7 +120,8 @@ namespace NativePbr
         struct Settings
         {
             std::array<std::array<float, 4>, 3> scene{{{0.f, 1.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}}};
-            std::array<float, 15> surface{1.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 0.f, 0.f, 0.12f, 0.f, 1.f, 0.f};
+            std::array<float, surfaceControls.size()> surface{
+                1.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 0.f, surfaceControls[8].initial, 0.12f, 0.f, surfaceControls[11].initial, 0.f, surfaceControls[13].initial, surfaceControls[14].initial, surfaceControls[15].initial};
             std::array<float, 4> probe{1.f, 0.f, 0.45f, 0.20f};
             std::array<float, 5> wetness{};
             std::vector<SkyVolume> skyVolumes;
@@ -128,6 +133,10 @@ namespace NativePbr
             unsigned sceneOutput = 0;
             bool forceManualBaseSrgb = false;
             bool separateVertexOcclusion = false;
+            bool enbCube = true;
+            bool enbExposure = true, enbIndirect = true, enbFilter = true;
+            bool enbGgx = true, enbLamp = true, enbMaterials = true;
+            bool enbAmbient = true, enbSky = true, enbIbl = true;
             bool preserveEnbShaders = true;
             bool lamplighterMaterialRoute = true;
             bool operator==(const Settings&) const = default;
@@ -299,7 +308,7 @@ namespace NativePbr
 
         void ApplyNamedMaterialEffects(std::string_view maskPath, decltype(MaterialSettings::values)& values)
         {
-            auto name = FileName(maskPath);
+            auto name = PackedStem(FileName(maskPath));
             const auto hasSuffix = [&](std::string_view suffix) {
                 return name.size() >= suffix.size() &&
                     _strnicmp(name.data() + name.size() - suffix.size(), suffix.data(), suffix.size()) == 0;
@@ -458,6 +467,18 @@ namespace NativePbr
                     }
                 }
                 if (section == "Compatibility") {
+                    if (raw == "0" || raw == "1") {
+                        if (key == "EnbExposureResponse") result.enbExposure = raw == "1";
+                        if (key == "EnbIndirectBalance") result.enbIndirect = raw == "1";
+                        if (key == "EnbGgxPrefilter") result.enbGgx = raw == "1";
+                        if (key == "EnbLampEmitter") result.enbLamp = raw == "1";
+                        if (key == "EnbMaterialBalance") result.enbMaterials = raw == "1";
+                        if (key == "EnbScreenLighting") result.enbAmbient = raw == "1";
+                        if (key == "EnbSkylightField") result.enbSky = raw == "1";
+                        if (key == "EnbIblTint") result.enbIbl = raw == "1";
+                        if (key == "EnbReflectionFilter") result.enbFilter = raw == "1";
+                    }
+                    if (key == "EnbDynamicCubemap" && (raw == "0" || raw == "1")) result.enbCube = raw == "1";
                     if (key == "PreserveEnbShaders" && (raw == "0" || raw == "1"))
                         result.preserveEnbShaders = raw == "1";
                     if (key == "LamplighterMaterialRoute" && (raw == "0" || raw == "1"))
@@ -476,7 +497,7 @@ namespace NativePbr
                     else ReadValue(probeControls, result.probe, key, raw);
                 }
                 if (material) {
-                    auto* path = key == "Mask" ? &material->mask :
+                    auto* mapPath = key == "Mask" ? &material->mask :
                         key == "BaseTexture" ? &material->baseTexture :
                         key == "EmissiveMap" ? &material->emissiveMap :
                         key == "FuzzMap" ? &material->fuzzMap :
@@ -484,10 +505,10 @@ namespace NativePbr
                         key == "CoatNormalMap" ? &material->coatNormalMap :
                         key == "BentNormalMap" ? &material->bentNormalMap :
                         key == "SkyMap" ? &material->skyMap : nullptr;
-                    if (!path) ReadValue(materialControls, material->values, key, raw, &material->specified);
-                    else if (raw.size() < path->size()) {
-                        path->fill(0);
-                        std::copy(raw.begin(), raw.end(), path->begin());
+                    if (!mapPath) ReadValue(materialControls, material->values, key, raw, &material->specified);
+                    else if (raw.size() < mapPath->size()) {
+                        mapPath->fill(0);
+                        std::copy(raw.begin(), raw.end(), mapPath->begin());
                     }
                 }
             }
@@ -580,6 +601,16 @@ namespace NativePbr
             output << "[Compatibility]\nAutomaticEffects=" << (values.automaticEffects ? '1' : '0')
                 << "\nSceneOutput=" << values.sceneOutput
                 << "\nForceManualBaseSrgb=" << (values.forceManualBaseSrgb ? '1' : '0')
+                << "\nEnbExposureResponse=" << (values.enbExposure ? '1' : '0')
+                << "\nEnbIndirectBalance=" << (values.enbIndirect ? '1' : '0')
+                << "\nEnbGgxPrefilter=" << (values.enbGgx ? '1' : '0')
+                << "\nEnbLampEmitter=" << (values.enbLamp ? '1' : '0')
+                << "\nEnbMaterialBalance=" << (values.enbMaterials ? '1' : '0')
+                << "\nEnbScreenLighting=" << (values.enbAmbient ? '1' : '0')
+                << "\nEnbSkylightField=" << (values.enbSky ? '1' : '0')
+                << "\nEnbIblTint=" << (values.enbIbl ? '1' : '0')
+                << "\nEnbReflectionFilter=" << (values.enbFilter ? '1' : '0')
+                << "\nEnbDynamicCubemap=" << (values.enbCube ? '1' : '0')
                 << "\nPreserveEnbShaders=" << (values.preserveEnbShaders ? '1' : '0')
                 << "\nLamplighterMaterialRoute=" << (values.lamplighterMaterialRoute ? '1' : '0')
                 << "\nSeparateVertexOcclusion=" << (values.separateVertexOcclusion ? '1' : '0') << '\n';
@@ -809,6 +840,37 @@ namespace NativePbr
 
         enum class SceneKind { unavailable, interior, exterior };
 
+        struct SceneExposureTransition
+        {
+            SceneKind scene = SceneKind::unavailable;
+            float displayed = 0.f;
+            float start = 0.f;
+            ULONGLONG startedAt = 0;
+            bool active = false;
+
+            float Update(SceneKind nextScene, float target, ULONGLONG now)
+            {
+                if (nextScene == SceneKind::unavailable)
+                    return scene == SceneKind::unavailable ? target : displayed;
+
+                if (scene != SceneKind::unavailable && nextScene != scene) {
+                    start = displayed;
+                    startedAt = now;
+                    active = start != target;
+                }
+                scene = nextScene;
+                constexpr ULONGLONG duration = 450;
+                if (!active || now - startedAt >= duration) {
+                    active = false;
+                    return displayed = target;
+                }
+
+                const float weight = SmoothStep(0.f, float(duration), float(now - startedAt));
+                // Quantize the blend weight so material state buffers can be reused.
+                return displayed = std::lerp(start, target, std::round(weight * 64.f) / 64.f);
+            }
+        };
+
         struct Scene
         {
             float hour = 12.f;
@@ -947,12 +1009,12 @@ namespace NativePbr
             }
         }
 
-        void DrawLightingSwitches(Settings& settings, bool help)
+        void DrawLightingSwitches(Settings& edited, bool help)
         {
-            for (size_t i = 12; i < surfaceControls.size(); ++i) {
-                bool enabled = settings.surface[i] >= 0.5f;
+            for (size_t i = 12; i < 15; ++i) {
+                bool enabled = edited.surface[i] >= 0.5f;
                 if (ui.checkbox(surfaceControls[i].label, &enabled))
-                    settings.surface[i] = enabled ? 1.f : 0.f;
+                    edited.surface[i] = enabled ? 1.f : 0.f;
                 if (help) ui.text(surfaceControls[i].help, nullptr);
             }
         }
@@ -988,7 +1050,33 @@ namespace NativePbr
             ui.checkbox("暂时切回基础 PBR (A/B)", &preview);
             static bool parameterHelp = false;
             ui.checkbox("显示参数说明", &parameterHelp);
+            if (ui.header("金属反射与光照过渡", 1 << 5)) {
+                DrawSliders(surfaceControls, edited.surface, parameterHelp, 15, 16);
+                if (parameterHelp) {
+                    ui.text("补偿仅作用于命名 PBR 材质的金属镜面。", nullptr);
+                    ui.text("室内外切换时，曝光和环境反射约在 450 毫秒内过渡。", nullptr);
+                }
+            }
             if (ui.header("ENB 与 Lamplighter 兼容", 1 << 5)) {
+                ui.checkbox("使用 ENB 动态立方图（已验证版本）", &edited.enbCube);
+                ui.checkbox("跟随 ENB 适应亮度调整高光", &edited.enbExposure);
+                ui.checkbox("按 ENB 间接光强度减少重复补光", &edited.enbIndirect);
+                ui.checkbox("ENB 动态立方图 GGX 预过滤", &edited.enbGgx);
+                ui.checkbox("扩展点光源高光展宽", &edited.enbLamp);
+                ui.checkbox("金属暗部与织物间接光平衡", &edited.enbMaterials);
+                ui.checkbox("ENB 屏幕间接光与遮蔽", &edited.enbAmbient);
+                ui.checkbox("ENB 天空光遮蔽", &edited.enbSky);
+                ui.checkbox("ENB IBL 环境色", &edited.enbIbl);
+                ui.checkbox("平滑 ENB 粗糙表面反射", &edited.enbFilter);
+                ui.checkbox("保留 ENB 着色器（重启生效）", &edited.preserveEnbShaders);
+                const char* enbStatus = "本次启动的 ENB 状态尚未就绪。";
+                switch (enbStartupMode.load(std::memory_order_relaxed)) {
+                case EnbStartupMode::absent: enbStatus = "本次启动未检测到 ENB。"; break;
+                case EnbStartupMode::immediate: enbStatus = "本次启动检测到 ENB，使用创建时替换。"; break;
+                case EnbStartupMode::preserving: enbStatus = "本次启动保留 ENB 着色器，匹配材质在绘制时替换。"; break;
+                default: break;
+                }
+                ui.text(enbStatus, nullptr);
                 ui.checkbox("Lamplighter 材质分流", &edited.lamplighterMaterialRoute);
                 const char* routeStatus = "尚未检测到 Lamplighter，保留原光照路径。";
                 if (!edited.lamplighterMaterialRoute) routeStatus = "已关闭：符合条件的材质也不执行 Lamplighter 分流。";
@@ -1003,8 +1091,8 @@ namespace NativePbr
                 ui.text(routeStatus, nullptr);
 
                 if (parameterHelp) {
-                    ui.text("默认开启，下一次匹配材质绘制生效。仅支持已验证的 Lamplighter 1.2.0 + ENB 路径。", nullptr);
-                    ui.text("普通材质不变；分流不接入 Lamplighter 的额外灯光和阴影数据。", nullptr);
+                    ui.text("默认开启，下一次匹配材质绘制生效。1.2.0 使用固定签名，1.3.1 实验路径核对原始技法和实际绑定着色器。", nullptr);
+                    ui.text("1.3.1 匹配已验证的着色器和光照缓冲时，PBR 会读取额外点光和阴影。", nullptr);
                     ui.text("要对比有无分流，请切换上方开关；基础 PBR 对照不是 Lamplighter 开关。", nullptr);
                     ui.text("保存设置才写入 INI；ENB 挂钩模式仍是启动设置。", nullptr);
                 }
@@ -1030,7 +1118,8 @@ namespace NativePbr
                     "过滤后粗糙度", "静态与场景回退反射", "动态探针反射贡献", "反射 mip（红 HDR／绿 LDR／蓝探针）",
                     "限幅前线性亮度", "曝光后场景亮度", "限幅损失（红 漫反射／绿 最终）", "天空反射", "弯曲法线", "探针天空可见度",
                     "限幅前线性 RGB", "曝光和编码后的 RGB", "最终限幅损失 RGB", "顶点亮度原值", "实际顶点 AO 因子", "太阳方向微阴影系数",
-                    "实际漫反射 AO（RGB）"};
+                    "实际漫反射 AO（RGB）", "ENB 参数（红 AO／绿 IL／蓝暗适应）",
+                    "ENB 状态（红天空光／绿 IBL／蓝 GGX）", "额外灯入射光", "屏幕响应（红 AO／绿 IL／蓝天空遮蔽）", "IBL 色调（中灰为中性）"};
                 constexpr auto viewCount = static_cast<unsigned>(std::size(views));
                 auto view = materialDebugView.load(std::memory_order_relaxed) % viewCount;
                 const auto viewButton = [&](unsigned selected, bool sameLine = false) {
@@ -1054,6 +1143,11 @@ namespace NativePbr
                 viewButton(5);
                 viewButton(6, true);
                 viewButton(7, true);
+                viewButton(29);
+                viewButton(30);
+                viewButton(31);
+                viewButton(32);
+                viewButton(33);
                 if (parameterHelp) {
                     ui.text("灰度图：金属度越白越接近金属；粗糙度越白越粗；AO 越白遮蔽越少。", nullptr);
                     ui.text("金属发黑且环境反射图也暗：先查立方图／探针和反射倍率，不要先提亮底色。", nullptr);
@@ -1393,6 +1487,12 @@ namespace NativePbr
         return lamplighterRouteEnabled.load(std::memory_order_relaxed);
     }
 
+    void SetEnbStartupMode(bool detected, bool preserving)
+    {
+        enbStartupMode.store(!detected ? EnbStartupMode::absent :
+            preserving ? EnbStartupMode::preserving : EnbStartupMode::immediate, std::memory_order_relaxed);
+    }
+
     bool PreserveEnbShaders()
     {
         const std::lock_guard lock(settingsMutex);
@@ -1482,7 +1582,7 @@ namespace NativePbr
     }
 
     static LightingValues ResolveMaterialLighting(const Settings& configured, bool preview, LightingValues result,
-        std::string_view maskPath, MaterialMaps* maps, std::string_view baseTexture)
+        std::string_view maskPath, MaterialMaps* maps, std::string_view baseTexture, NifLayerPaths nifLayers = {})
     {
         if (maps) {
             *maps = {};
@@ -1491,6 +1591,16 @@ namespace NativePbr
         const auto* material = preview ? nullptr : FindMaterial(configured.materials, maskPath, baseTexture);
         const auto* imported = preview ? nullptr : FindImportedMaterial(configured, maskPath, baseTexture);
         auto parameters = MaterialParameters(maskPath, !preview && configured.automaticEffects);
+        if (maps && maps->useNifEmissive) {
+            const auto derive = [&](size_t index) {
+                return parameters[index] == 0.f && !(material && material->specified.test(index)) &&
+                    !(imported && imported->specified.test(index));
+            };
+            maps->deriveFuzzWeight = !nifLayers.fuzz.empty() && derive(3);
+            maps->deriveCoatWeight = (!nifLayers.coatColor.empty() || !nifLayers.coatNormal.empty()) && derive(7);
+            if (maps->deriveFuzzWeight) parameters[3] = 0.35f;
+            if (maps->deriveCoatWeight) parameters[7] = 0.35f;
+        }
         if (imported) {
             for (std::size_t i = 0; i < parameters.size(); ++i)
                 if (imported->specified.test(i)) parameters[i] = imported->values[i];
@@ -1532,6 +1642,8 @@ namespace NativePbr
         result[57] = parameters[33];
         result[58] = std::round(parameters[34]);
         result[59] = parameters[35] - 1.f;
+        if (maps) maps->authoredMipCurve = (material && material->specified.test(35)) ||
+            (imported && imported->specified.test(35));
         result[55] = std::round(parameters[36]);
         result[51] = parameters[37] < 0.f ? 0.f : 1.f + parameters[37];
         result[60] = parameters[38];
@@ -1557,6 +1669,12 @@ namespace NativePbr
                 maps->coatColor = resolveMap(&MaterialSettings::coatColorMap);
                 maps->coatNormal = resolveMap(&MaterialSettings::coatNormalMap);
             }
+            if (maps->useNifEmissive) {
+                if (maps->bentNormal.empty()) maps->bentNormal = nifLayers.bentNormal;
+                if (result[12] > 0.f && maps->fuzz.empty()) maps->fuzz = nifLayers.fuzz;
+                if (result[18] > 0.f && maps->coatColor.empty()) maps->coatColor = nifLayers.coatColor;
+                if (result[18] > 0.f && maps->coatNormal.empty()) maps->coatNormal = nifLayers.coatNormal;
+            }
         }
         if (result[18] > 0.f) {
             result[19] = parameters[8];
@@ -1570,7 +1688,7 @@ namespace NativePbr
         return result;
     }
 
-    LightingValues GetLightingValues(std::string_view maskPath, MaterialMaps* maps, std::string_view baseTexture)
+    LightingValues GetLightingValues(std::string_view maskPath, MaterialMaps* maps, std::string_view baseTexture, NifLayerPaths nifLayers)
     {
         struct Snapshot
         {
@@ -1581,6 +1699,7 @@ namespace NativePbr
             ULONGLONG lastRefresh = 0;
             std::uint64_t revision = 0;
             float moisture = 0.f;
+            std::array<SceneExposureTransition, 3> sceneTransitions;
             bool bypass = false;
         };
         thread_local Snapshot snapshot;
@@ -1611,11 +1730,13 @@ namespace NativePbr
                     snapshot.values[15] = interior[3];
                 } else if (scene.kind == SceneKind::exterior) {
                     const float weight = SmoothStep(5.f, 8.f, scene.hour) * (1.f - SmoothStep(17.f, 20.f, scene.hour));
-                    const float step = std::round(weight * 32.f) / 32.f;
+                    const float step = std::round(weight * 128.f) / 128.f;
                     for (std::size_t index = 0; index < 3; ++index)
                         snapshot.values[index] = std::lerp(night[index], day[index], step);
                     snapshot.values[15] = std::lerp(night[3], day[3], step);
                 }
+                for (std::size_t index = 0; index < snapshot.sceneTransitions.size(); ++index)
+                    snapshot.values[index] = snapshot.sceneTransitions[index].Update(scene.kind, snapshot.values[index], now);
                 if (scene.kind == SceneKind::exterior && snapshot.settings.wetness[0] > 0.f) {
                     const float rain = RainIntensity();
                     const float delta = rain - snapshot.moisture;
@@ -1638,12 +1759,28 @@ namespace NativePbr
                 snapshot.values[96] = snapshot.settings.surface[14] >= 0.5f ? 1.f : 0.f;
                 snapshot.values[98] = snapshot.settings.surface[12] >= 0.5f ? 1.f : 0.f;
                 snapshot.values[99] = snapshot.settings.surface[13] >= 0.5f ? 1.f : 0.f;
+                snapshot.values[103] = snapshot.settings.surface[15];
+            } else {
+                snapshot.sceneTransitions = {};
             }
         }
 
         if (maskPath.empty() && !maps) return snapshot.values;
-        auto result = ResolveMaterialLighting(snapshot.settings, snapshot.bypass, snapshot.values, maskPath, maps, baseTexture);
-        if (maps) maps->roomReflection = snapshot.roomReflection;
+        auto result = ResolveMaterialLighting(snapshot.settings, snapshot.bypass, snapshot.values, maskPath, maps, baseTexture, nifLayers);
+        if (maps) {
+            maps->enbCube = !snapshot.bypass && snapshot.settings.enbCube;
+            maps->enbExposure = snapshot.settings.enbExposure;
+            maps->enbIndirect = snapshot.settings.enbIndirect;
+            maps->enbGgx = snapshot.settings.enbGgx;
+            maps->enbLamp = snapshot.settings.enbLamp;
+            maps->enbMaterials = snapshot.settings.enbMaterials;
+            maps->enbAmbient = snapshot.settings.enbAmbient;
+            maps->enbSky = snapshot.settings.enbSky;
+            maps->enbIbl = snapshot.settings.enbIbl;
+            maps->enbFilter = snapshot.settings.enbFilter;
+            maps->roomReflection = snapshot.roomReflection;
+        }
         return result;
     }
 }
+

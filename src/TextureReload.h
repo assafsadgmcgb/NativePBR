@@ -23,5 +23,5 @@ namespace NativePbr
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ReloadTexture(
         ID3D11Device* device, std::string_view texturePath, DXGI_FORMAT originalFormat,
         TextureColorSpace colorSpace, bool cube, bool loadOnFirstUse = false,
-        bool* loadedFromGameResource = nullptr, MissingTexturePolicy missing = MissingTexturePolicy::keepPrevious);
+        bool* loadedFromGameResource = nullptr, MissingTexturePolicy missing = MissingTexturePolicy::keepPrevious, bool immediateNamedMask = false);
 }

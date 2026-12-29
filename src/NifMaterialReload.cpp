@@ -369,7 +369,13 @@ namespace NativePbr
         bool Refresh(WatchedNif& watched, bool initial)
         {
             const auto stamp = FileInfo(watched.path);
-            if (!stamp || stamp == watched.stamp) {
+            if (!stamp) {
+                const bool removed = watched.stamp.has_value();
+                watched.stamp.reset();
+                watched.pending.reset();
+                return removed;
+            }
+            if (stamp == watched.stamp) {
                 watched.pending.reset();
                 return false;
             }
@@ -438,6 +444,7 @@ namespace NativePbr
             // Unedited originals only matter if they might alias a changed material.
             Overrides changed;
             for (const auto& model : state.models) {
+                if (!model.stamp) continue;
                 for (const auto& shape : model.shapes) {
                     for (const auto& original : shape.originals)
                         if (!SameMaterial(original, shape.current))
@@ -451,6 +458,7 @@ namespace NativePbr
             }
             auto overrides = std::make_shared<Overrides>(std::move(changed));
             for (const auto& watched : state.models) {
+                if (!watched.stamp) continue;
                 for (const auto& shape : watched.shapes) {
                     if (shape.current.environmentMap && overrides->contains(shape.current.paths[0]))
                         overrides->emplace(shape.current.paths[0], MaterialOverride{shape.current, shape.current});
@@ -463,7 +471,17 @@ namespace NativePbr
         DWORD WINAPI PollNifs(void* state)
         {
             std::unique_ptr<WatchState> watches(static_cast<WatchState*>(state));
-            std::map<std::wstring, HANDLE> directories;
+            struct DirectoryWatch {
+                HANDLE signal = INVALID_HANDLE_VALUE;
+                bool retained = false;
+                DirectoryWatch() = default;
+                DirectoryWatch(const DirectoryWatch&) = delete;
+                DirectoryWatch& operator=(const DirectoryWatch&) = delete;
+                ~DirectoryWatch() {
+                    if (signal != INVALID_HANDLE_VALUE) FindCloseChangeNotification(signal);
+                }
+            };
+            std::map<std::wstring, DirectoryWatch> directories;
             bool changed = false;
             for (;;) {
                 Sleep(pollIntervalMs);
@@ -477,18 +495,28 @@ namespace NativePbr
                         WatchedNif model{std::move(path), {}, {}, {}};
                         // Arm directory notifications before reading the first snapshot.
                         const auto directory = model.path.substr(0, model.path.find_last_of(L"\\/"));
-                        auto [entry, first] = directories.try_emplace(directory, INVALID_HANDLE_VALUE);
-                        if (first) entry->second = FindFirstChangeNotificationW(directory.c_str(), FALSE,
+                        auto [entry, first] = directories.try_emplace(directory);
+                        if (first) entry->second.signal = FindFirstChangeNotificationW(directory.c_str(), FALSE,
                             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
-                        model.directorySignal = entry->second;
-                        if (Refresh(model, true) && std::any_of(model.shapes.begin(), model.shapes.end(),
+                        model.directorySignal = entry->second.signal;
+                        const bool loaded = Refresh(model, true);
+                        if (!loaded) {
+                            std::lock_guard guard(discoveryLock);
+                            discovered.erase(model.path);
+                        } else if (std::any_of(model.shapes.begin(), model.shapes.end(),
                                 [](const Shape& shape) { return shape.current.environmentMap; })) {
                             changed = changed || published.load(std::memory_order_acquire) != nullptr;
                             watches->models.push_back(std::move(model));
+                            entry->second.retained = true;
                         }
                     }
+                    // Share a provisional notification across all files in this batch.
+                    // Malformed files and meshes without envmaps have no subscriber.
+                    if (!added.empty())
+                        std::erase_if(directories, [](const auto& item) { return !item.second.retained; });
                     std::set<HANDLE> dirty;
-                    for (auto& [directory, signal] : directories) {
+                    for (auto& [directory, watch] : directories) {
+                        auto& signal = watch.signal;
                         if (signal != INVALID_HANDLE_VALUE && WaitForSingleObject(signal, 0) == WAIT_OBJECT_0) {
                             dirty.insert(signal);
                             if (!FindNextChangeNotification(signal)) {

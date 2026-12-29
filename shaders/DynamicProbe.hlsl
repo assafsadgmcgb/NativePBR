@@ -167,12 +167,8 @@ void Summarize(uint3 samplePosition : SV_GroupThreadID, uint sampleIndex : SV_Gr
     }
 }
 
-[numthreads(8, 8, 1)]
-void Prefilter(uint3 pixel : SV_DispatchThreadID)
+float4 IntegrateGgx(uint3 pixel, uint width)
 {
-    uint width, height, faces;
-    Output.GetDimensions(width, height, faces);
-    if (pixel.x >= width || pixel.y >= height) return;
     const float3 n = Direction(pixel, width);
     const float3 tangent = normalize(cross(abs(n.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0), n));
     const float3 bitangent = cross(n, tangent);
@@ -199,7 +195,25 @@ void Prefilter(uint3 pixel : SV_DispatchThreadID)
         sum += History.SampleLevel(LinearClamp, ray, lod) * facing;
         weight += facing;
     }
-    float4 filtered = sum / max(weight, 1e-5);
+    return sum / max(weight, 1e-5);
+}
+
+[numthreads(8, 8, 1)]
+void EnbGgx(uint3 pixel : SV_DispatchThreadID)
+{
+    uint width, height, faces;
+    Output.GetDimensions(width, height, faces);
+    if (pixel.x >= width || pixel.y >= height) return;
+    Output[pixel] = float4(IntegrateGgx(pixel,width).rgb,1.0);
+}
+
+[numthreads(8, 8, 1)]
+void Prefilter(uint3 pixel : SV_DispatchThreadID)
+{
+    uint width, height, faces;
+    Output.GetDimensions(width, height, faces);
+    if (pixel.x >= width || pixel.y >= height) return;
+    float4 filtered = IntegrateGgx(pixel,width);
     // Fill only part of the missing energy, and only for broad reflections.
     // The remainder still comes from the material's authored fallback.
     const float4 estimate = CapturedLighting.Load(0);

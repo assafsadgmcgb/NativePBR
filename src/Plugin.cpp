@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -21,6 +25,7 @@
 #include <intrin.h>
 #include "DynamicProbe.h"
 #include "MaterialBinding.h"
+#include "LampAuto90.h"
 #include "NifMaterialReload.h"
 #include "TextureReload.h"
 
@@ -70,10 +75,19 @@ namespace
 
     using ShaderId = std::array<unsigned char, 16>;
 
+    struct PackShaderIds
+    {
+        ShaderId original;
+        std::uint32_t technique;
+        ShaderId advanced, basic, dry;
+    };
+#include "ShaderPackData.h"
+
     struct Replacement
     {
         ShaderId originalId{};
         std::vector<unsigned char> bytecode, basicBytecode, dryBytecode;
+        std::uint32_t technique{};
     };
 
     struct DeviceHook
@@ -90,6 +104,21 @@ namespace
     std::atomic_bool deferEnbReplacement;
     std::atomic<HMODULE> routeLamp{};
     constexpr GUID materialRoute57Tag{0xf3e15ab8,0x778f,0x484b,{0xa8,0x27,0x35,0xb6,0x06,0xcc,0xcd,0xc2}};
+
+    // Index by immutable replacement order. A provider object can serve several vanilla techniques.
+#include "LampResourceCheck64.inl"
+    struct LampContract { std::uint32_t technique; ShaderId shader; };
+    constexpr LampContract lampContracts[] = {
+#include "LampContracts64.inl"
+    };
+    using NativePbr::ScreenContract80;
+    using NativePbr::screenContracts80;
+    using NativePbr::screenFlag80;
+    constexpr GUID lampLightsTag{0x1f37f1dc,0xffca,0x491e,{0x9d,0x55,0x61,0xe3,0xbb,0x9f,0x34,0xc1}};
+    using LampTechniqueMask = std::array<std::uint32_t, 3>;
+    static_assert(std::size(shaderPack) <= 96);
+    std::atomic<HMODULE> lamp131{};
+    constexpr GUID lamp131Tag{0xdd5b0a16,0x43c6,0x474e,{0x8a,0x3c,0xfb,0x2b,0x3e,0x18,0x0d,0x1e}};
 
     SRWLOCK deviceLock = SRWLOCK_INIT;
     std::wstring logPath;
@@ -155,6 +184,14 @@ namespace
         return size == containerSize;
     }
 
+    const PackShaderIds* PackEntry(const ShaderId& original)
+    {
+        const auto end = std::end(shaderPack);
+        const auto found = std::lower_bound(std::begin(shaderPack), end, original,
+            [](const PackShaderIds& entry, const ShaderId& key) { return entry.original < key; });
+        return found != end && found->original == original ? found : nullptr;
+    }
+
     unsigned char HexDigit(wchar_t digit)
     {
         if (digit >= L'0' && digit <= L'9') return static_cast<unsigned char>(digit - L'0');
@@ -197,7 +234,12 @@ namespace
                 replacement.originalId[i] = static_cast<unsigned char>(
                     (HexDigit(filename[2 * i]) << 4) | HexDigit(filename[2 * i + 1]));
             }
-            const auto loadVariant = [&](const wchar_t* folder, std::vector<unsigned char>& bytecode) {
+            const auto* pack = PackEntry(replacement.originalId);
+            if (!pack || !std::equal(pack->advanced.begin(), pack->advanced.end(), replacement.bytecode.begin() + 4)) {
+                Log("NativePBR: ignored pixel shader from a different build.\n");
+                continue;
+            }
+            const auto loadVariant = [&](const wchar_t* folder, const ShaderId& expected, std::vector<unsigned char>& bytecode) {
                 const HANDLE variantFile = CreateFileW((directory + folder + filename).c_str(), GENERIC_READ,
                     FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (variantFile == INVALID_HANDLE_VALUE) return;
@@ -209,30 +251,44 @@ namespace
                         !ValidDxbc(bytecode.data(), size)) bytecode.clear();
                 }
                 CloseHandle(variantFile);
+                if (!bytecode.empty() && (!std::equal(expected.begin(), expected.end(), bytecode.begin() + 4) ||
+                    !NativePbr::MaterialRoute57::MatchingIo(replacement.bytecode, bytecode))) {
+                    bytecode.clear();
+                    Log("NativePBR: ignored mismatched optional pixel shader variant.\n");
+                }
             };
-            loadVariant(L"Basic\\", replacement.basicBytecode);
-            loadVariant(L"Dry\\", replacement.dryBytecode);
+            loadVariant(L"Basic\\", pack->basic, replacement.basicBytecode);
+            loadVariant(L"Dry\\", pack->dry, replacement.dryBytecode);
             replacements.push_back(std::move(replacement));
         } while (FindNextFileW(search, &entry));
         FindClose(search);
         std::sort(replacements.begin(), replacements.end(),
             [](const Replacement& left, const Replacement& right) { return left.originalId < right.originalId; });
 
-        FILE* manifest = nullptr;
-        if (_wfopen_s(&manifest, (directory + L"techniques.txt").c_str(), L"rt") != 0 || !manifest) return;
-        unsigned int technique = 0;
-        char hex[33]{};
-        while (fscanf_s(manifest, "%8x %32[0-9a-f]", &technique, hex, static_cast<unsigned int>(sizeof(hex))) == 2) {
-            if (std::strlen(hex) != 32 || technique >> 24 != 1) break;
+        std::ifstream manifest(std::filesystem::path(directory + L"techniques.txt"));
+        std::string line, techniqueText, hex, extra;
+        while (std::getline(manifest, line)) {
+            if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
+            line.resize(std::min(line.size(), line.find_first_of("#;")));
+            std::istringstream row(line);
+            if (!(row >> techniqueText >> hex) || (row >> extra) || techniqueText.size() != 8 ||
+                hex.size() != 32 || hex.find_first_not_of("0123456789abcdefABCDEF") != hex.npos) continue;
+            std::uint32_t technique{};
+            const auto end = techniqueText.data() + techniqueText.size();
+            const auto parsed = std::from_chars(techniqueText.data(), end, technique, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || technique >> 24 != 1) continue;
             ShaderId id{};
             for (std::size_t i = 0; i < id.size(); ++i) {
                 id[i] = static_cast<unsigned char>((HexDigit(hex[2 * i]) << 4) | HexDigit(hex[2 * i + 1]));
             }
+            const auto* pack = PackEntry(id);
+            if (!pack || pack->technique != technique) continue;
             const auto match = std::lower_bound(replacements.begin(), replacements.end(), id,
                 [](const Replacement& candidate, const ShaderId& key) { return candidate.originalId < key; });
-            if (match != replacements.end() && match->originalId == id) techniques.emplace(technique, &*match);
+            if (match != replacements.end() && match->originalId == id) { match->technique = technique; techniques.emplace(technique, &*match); }
         }
-        std::fclose(manifest);
+
+        if (techniques.empty()) Log("NativePBR: no valid shader technique mapping was loaded.\n");
     }
 
     bool PatchPointer(void** slot, void* expected, void* replacement)
@@ -302,10 +358,20 @@ namespace
             [table](const DeviceHook& entry) { return entry.table == table; });
         const auto create = hook == deviceHooks.end() ? nullptr : hook->create;
         ReleaseSRWLockShared(&deviceLock);
-        if (!create) {
-            return E_UNEXPECTED;
-        }
-        if (output && ValidDxbc(bytes, length)) {
+        if (!create || create == CreatePixelShader) return E_UNEXPECTED;
+        // Detect a third-party forwarding chain that leads back to the same device.
+        struct Call { ID3D11Device* device; Call* previous; };
+        thread_local Call* current = nullptr;
+        for (auto* call = current; call; call = call->previous)
+            if (call->device == device) return E_UNEXPECTED;
+        Call call{device, current};
+        struct RestoreCall {
+            Call*& current;
+            Call* previous;
+            ~RestoreCall() { current = previous; }
+        } restore{current, current};
+        current = &call;
+        if (output && !linkage && ValidDxbc(bytes, length)) {
             ShaderId id;
             std::memcpy(id.data(), static_cast<const unsigned char*>(bytes) + 4, id.size());
             using namespace NativePbr::MaterialRoute57;
@@ -333,6 +399,10 @@ namespace
                     const BYTE stamp = 1;
                     if (eligible && SUCCEEDED((*output)->SetPrivateData(materialRoute57Tag, sizeof(stamp), &stamp))) {
                         NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::validated);
+                        if (HasLamp131Resources(original)) {
+                            const UINT tech = onlyTechnique;
+                            (*output)->SetPrivateData(lampLightsTag, sizeof(tech), &tech);
+                        }
                         Log("NativePBR Route57: approved scoped 1.2.0 candidate; original shader creation preserved.\n");
                     } else {
                         Log("NativePBR Route57: known shader refused by caller, linkage, signature, or ENB gate.\n");
@@ -343,7 +413,8 @@ namespace
 
             const auto replacement = std::lower_bound(replacements.begin(), replacements.end(), id,
                 [](const Replacement& entry, const ShaderId& key) { return entry.originalId < key; });
-            if (replacement != replacements.end() && replacement->originalId == id) {
+            const bool known = replacement != replacements.end() && replacement->originalId == id;
+            if (known && !linkage && MatchingIo(Bytes{static_cast<const unsigned char*>(bytes), length}, replacement->bytecode)) {
                 if (!deferEnbReplacement.load(std::memory_order_relaxed)) {
                     ID3D11PixelShader* shader = nullptr;
                     const HRESULT result = create(device, replacement->bytecode.data(), replacement->bytecode.size(),
@@ -361,7 +432,61 @@ namespace
                 if (SUCCEEDED(result) && *output) NativePbr::TagOriginalShaderId(*output, id.data());
                 return result;
             }
-            if (NativePbr::MaterialTraceEnabled()) {
+            const auto modernLamp = lamp131.load(std::memory_order_relaxed);
+            const auto provider = modernLamp ? modernLamp : lamp;
+            if (!known && provider && deferEnbReplacement.load(std::memory_order_relaxed)) {
+                HMODULE sender{};
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(caller), &sender) && sender == provider) {
+                    const Bytes source{static_cast<const unsigned char*>(bytes), length};
+                    LampTechniqueMask mask{};
+                    const auto contract = std::find_if(std::begin(lampContracts),std::end(lampContracts),
+                        [&](const LampContract& entry){ return entry.shader == id; });
+                    const auto screen=std::find_if(std::begin(screenContracts80),std::end(screenContracts80),
+                        [&](const ScreenContract80& s){return s.shader==id && s.size==length;});
+                    const bool cachedScreen=screen!=std::end(screenContracts80);
+                    const bool screenOnly=modernLamp && HasLamp131Resources(source,true);
+                    const bool fixedFull=modernLamp && contract!=std::end(lampContracts);
+                    // A recognized cache entry must not fall through to generic IO matching.
+                    if (fixedFull && (screenOnly || !HasLamp131Resources(source)))
+                        return create(device,bytes,length,linkage,output);
+                    if (cachedScreen && !screenOnly) return create(device,bytes,length,linkage,output);
+                    const auto compatible = [&](Bytes target) {
+                        return SameSignature(source, target, true, true, false) &&
+                            SameSignature(source, target, false, true, false);
+                    };
+                    for (size_t i = 0; i < replacements.size() && i < mask.size()*32; ++i) {
+                        const auto& r = replacements[i];
+                        const auto fixed = fixedFull ? contract->technique : cachedScreen ? screen->technique : 0u;
+                        if (fixed) {
+                            const auto exact = techniques.find(fixed);
+                            if (exact == techniques.end() || exact->second != &r) continue;
+                        } else if (screenOnly && !NativePbr::IsScreenTechnique90(r.technique)) continue;
+                        const bool certified = fixedFull && MatchingIo(source,r.bytecode) &&
+                            MatchingIo(source,r.basicBytecode) && MatchingIo(source,r.dryBytecode);
+                        if (certified || (!fixedFull && compatible(r.bytecode) && compatible(r.basicBytecode) && compatible(r.dryBytecode)))
+                            mask[i/32] |= 1u << (i%32);
+                    }
+                    const HRESULT result = create(device, bytes, length, linkage, output);
+                    if (SUCCEEDED(result) && *output) {
+                        NativePbr::TagOriginalShaderId(*output, id.data());
+                        if (mask[0] || mask[1] || mask[2]) {
+                            const bool knownLayout = modernLamp && contract != std::end(lampContracts);
+                            // Some 1.2.0 variants share the full layout. Require the actual declarations and index pattern.
+                            if (screenOnly || knownLayout || HasLamp131Resources(source)) {
+                                const UINT certified = screenOnly ? ((cachedScreen ? screen->technique : 0u) | screenFlag80) :
+                                    knownLayout ? contract->technique : 0u;
+                                (*output)->SetPrivateData(lampLightsTag,sizeof(certified),&certified);
+                            }
+                        }
+                        if ((mask[0] || mask[1] || mask[2]) &&
+                            SUCCEEDED((*output)->SetPrivateData(lamp131Tag, sizeof(mask), mask.data())))
+                            NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::validated);
+                    }
+                    return result;
+                }
+            }
+            if (!known && NativePbr::MaterialTraceEnabled()) {
                 const HRESULT result = create(device, bytes, length, linkage, output);
                 if (SUCCEEDED(result) && *output) NativePbr::TagOriginalShaderId(*output, id.data());
                 return result;
@@ -379,6 +504,22 @@ namespace
         if (hook == deviceHooks.end()) {
             void** slot = &table[pixelShaderSlot];
             const auto previous = *slot;
+            if (previous == reinterpret_cast<void*>(&CreatePixelShader)) {
+                // A copied vtable no longer identifies the original by its address.
+                const auto known = deviceHooks.empty() ? nullptr : deviceHooks.front().create;
+                if (known && std::all_of(deviceHooks.begin(), deviceHooks.end(),
+                    [known](const DeviceHook& entry) { return entry.create == known; })) {
+                    deviceHooks.push_back({table, known});
+                } else {
+                    Log("NativePBR: copied D3D11 table has no unambiguous downstream factory.\n");
+                }
+                ReleaseSRWLockExclusive(&deviceLock);
+                return;
+            }
+            if (!previous) {
+                ReleaseSRWLockExclusive(&deviceLock);
+                return;
+            }
             deviceHooks.push_back({table, reinterpret_cast<PixelShaderFactory>(previous)});
             if (!PatchPointer(slot, previous, reinterpret_cast<void*>(&CreatePixelShader))) {
                 deviceHooks.pop_back();
@@ -440,8 +581,8 @@ namespace
     bool InstallHooks()
     {
         ReadReplacements();
-        if (replacements.empty()) {
-            Log("NativePBR: no compiled replacement shaders found.\n");
+        if (replacements.empty() || techniques.empty()) {
+            Log("NativePBR: shader pack incomplete; leaving the existing shaders active.\n");
             return false;
         }
         auto** slot = FindImport("d3d11.dll", "D3D11CreateDeviceAndSwapChain");
@@ -451,10 +592,12 @@ namespace
         }
         const auto previous = *slot;
         const bool enb = DetectEnbFactory(previous);
-        const bool defer = enb && NativePbr::PreserveEnbShaders();
+        const bool standaloneLamp = !enb && (lamp131.load(std::memory_order_relaxed) || routeLamp.load(std::memory_order_relaxed)) && NativePbr::LamplighterMaterialRouteEnabled();
+        const bool defer = (enb && NativePbr::PreserveEnbShaders()) || standaloneLamp;
         deferEnbReplacement.store(defer, std::memory_order_relaxed);
-        if (!defer && routeLamp.load(std::memory_order_relaxed)) NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::needsEnb);
-        if (defer) Log("NativePBR: ENB exports detected; keeping initial shader bytecode and selecting PBR at draw time.\n");
+        if (!defer && (routeLamp.load(std::memory_order_relaxed) || lamp131.load(std::memory_order_relaxed))) NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::needsEnb);
+        if (standaloneLamp) Log("NativePBR: standalone Lamplighter deferred material routing.\n");
+        else if (defer) Log("NativePBR: ENB exports detected; keeping initial shader bytecode and selecting PBR at draw time.\n");
         else if (enb) Log("NativePBR: ENB exports detected; PreserveEnbShaders=0 retains creation-time replacement.\n");
         originalDeviceFactory.store(reinterpret_cast<DeviceFactory>(previous));
         if (!PatchPointer(slot, previous, reinterpret_cast<void*>(&CreateDeviceAndSwapChain))) {
@@ -473,6 +616,7 @@ namespace
         NativePbr::InitializeNifMaterialReload();
         NativePbr::ConfigureDynamicProbe(Log, PatchPointer);
         materialHooksReady.store(true);
+        NativePbr::SetEnbStartupMode(enb, defer);
         ObserveFileOpens<char>("CreateFileA");
         ObserveFileOpens<wchar_t>("CreateFileW");
         Log("NativePBR: attached to the Skyrim device import.\n");
@@ -511,7 +655,14 @@ namespace
             Log("NativePBR Route58: exact Lamplighter 1.2.0 contract eligible; runtime menu decides named draws.\n");
         }
 
-        if (!routeLamp.load(std::memory_order_relaxed)) NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::unsupported);
+        if (!cs && !terrain && !GetModuleHandleW(L"intellightent-ng.dll") &&
+            !GetModuleHandleW(L"NativeMeshLightFlickerFix.dll") && v.known &&
+            v.major == 1 && v.minor == 3 && v.patch == 1 && v.build == 0) {
+            lamp131.store(lamp, std::memory_order_relaxed);
+            Log("NativePBR: Lamplighter 1.3.1 per-draw signature checks enabled.\n");
+            NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::waiting);
+        }
+        if (!lamp131.load() && !routeLamp.load(std::memory_order_relaxed)) NativePbr::SetLamplighterRouteStatus(NativePbr::RouteStatus::unsupported);
         char text[200]{};
         if (v.known) {
             std::snprintf(text, sizeof(text),
@@ -529,7 +680,7 @@ namespace
             Log("NativePBR LightInterop: CommunityShaders is loaded; Lamplighter documents this combination as unsupported.\n");
             break;
         default:
-            Log("NativePBR LightInterop: no verified external lights imported; existing ENB routing and PBR lighting are unchanged.\n");
+            Log("NativePBR LightInterop: external lighting enabled per draw only on verified 1.2.0/1.3.1 resource layouts.\n");
             break;
         }
     }
@@ -563,11 +714,34 @@ bool NativePbr::HasReplacementTechnique(std::uint32_t technique)
 bool NativePbr::CanReplaceTechnique(std::uint32_t technique, ID3D11PixelShader* shader)
 {
     const auto found = techniques.find(technique);
-    return found != techniques.end() &&
-        (!deferEnbReplacement.load(std::memory_order_relaxed) ||
-            OriginalShaderIdMatches(shader, found->second->originalId.data()));
+    return found != techniques.end() && OriginalShaderIdMatches(shader, found->second->originalId.data());
 }
 
+
+bool NativePbr::HasLampLightContract(ID3D11PixelShader* shader, std::uint32_t technique, bool* screenOnly)
+{
+    UINT length=sizeof(technique);
+    std::uint32_t certified{};
+    const bool valid=shader && SUCCEEDED(shader->GetPrivateData(lampLightsTag,&length,&certified)) &&
+        length==sizeof(certified) && MatchesLamp90(certified,technique);
+    if (screenOnly) *screenOnly=valid && (certified & screenFlag80)!=0;
+    return valid;
+}
+
+bool NativePbr::CanRouteLampOverlay(std::uint32_t technique, ID3D11PixelShader* record, ID3D11PixelShader* bound)
+{
+    if (!bound || !record || (!lamp131.load(std::memory_order_relaxed) && !routeLamp.load(std::memory_order_relaxed)) ||
+        !deferEnbReplacement.load(std::memory_order_relaxed) || !LamplighterMaterialRouteEnabled()) return false;
+    const auto it = techniques.find(technique);
+    if (it == techniques.end()) return false;
+    // Either the engine record owns this stamped provider shader, or the underlying record is verified stock.
+    if (bound != record && !OriginalShaderIdMatches(record, it->second->originalId.data())) return false;
+    LampTechniqueMask mask{};
+    UINT size = sizeof(mask);
+    const auto index = static_cast<size_t>(it->second - replacements.data());
+    return index < mask.size()*32 && SUCCEEDED(bound->GetPrivateData(lamp131Tag, &size, mask.data())) &&
+        size == sizeof(mask) && (mask[index/32] & (1u << (index%32)));
+}
 
 bool NativePbr::CanRouteLamplighterMaterial(std::uint32_t technique, ID3D11PixelShader* shader)
 {
@@ -585,7 +759,11 @@ ID3D11PixelShader* NativePbr::ShaderForTechnique(ID3D11Device* device, std::uint
     if (found == techniques.end()) return nullptr;
     using Microsoft::WRL::ComPtr;
     thread_local ComPtr<ID3D11Device> cachedDevice;
-    thread_local std::unordered_map<std::uint32_t, ComPtr<ID3D11PixelShader>> shaders;
+    struct CachedShader {
+        ComPtr<ID3D11PixelShader> shader;
+        ULONGLONG retryAfter{};
+    };
+    thread_local std::unordered_map<std::uint32_t, CachedShader> shaders;
     if (cachedDevice.Get() != device) {
         shaders.clear();
         cachedDevice = device;
@@ -595,20 +773,26 @@ ID3D11PixelShader* NativePbr::ShaderForTechnique(ID3D11Device* device, std::uint
         variant == ShaderVariant::dry ? replacement.dryBytecode : replacement.bytecode;
     if (bytecode.empty()) return nullptr;
     const auto key = technique | (static_cast<std::uint32_t>(variant) << 30);
-    auto [entry, inserted] = shaders.try_emplace(key);
-    if (inserted) {
+    auto& entry = shaders.try_emplace(key).first->second;
+    if (!entry.shader) {
+        const auto now = GetTickCount64();
+        if (now < entry.retryAfter) return nullptr;
+        ComPtr<ID3D11PixelShader> shader;
         if (SUCCEEDED(device->CreatePixelShader(bytecode.data(), bytecode.size(),
-                nullptr, entry->second.GetAddressOf())) && entry->second) {
-            TagReplacementShader(entry->second.Get());
-            TagOriginalShaderId(entry->second.Get(), replacement.originalId.data());
+                nullptr, &shader)) && shader) {
+            TagReplacementShader(shader.Get());
+            TagOriginalShaderId(shader.Get(), replacement.originalId.data());
+            entry.shader = std::move(shader);
             char message[128]{};
             const char* name = variant == ShaderVariant::basic ? "basic" :
                 variant == ShaderVariant::dry ? "advanced without water film" : "advanced";
             std::snprintf(message, sizeof(message), "NativePBR: prepared %s draw-time shader for technique %08x.\n", name, technique);
             Log(message);
+        } else {
+            entry.retryAfter = now + 1000;
         }
     }
-    return entry->second.Get();
+    return entry.shader.Get();
 }
 
 extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SkseInterface* skse, PluginInfo* info)
@@ -616,7 +800,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SkseInterface* skse
     if (!skse || !info) {
         return false;
     }
-    *info = { 1, "NativePBR", 60 };
+    *info = { 1, "NativePBR", 92 };
     return !skse->isEditor && skse->runtimeVersion == supportedRuntime;
 }
 
@@ -626,7 +810,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SkseInterface* skse)
         return false;
     }
     InitializeLog();
-    Log("NativePBR 0.60-dev Diagnostics: SKSE plugin loaded.\n");
+    Log("NativePBR 0.92-dev ENB lighting: SKSE plugin loaded.\n");
     NativePbr::InitializeLightingSettings();
     if (skse->skseVersion && skse->queryInterface && skse->getPluginHandle) {
         const auto* messaging = static_cast<const SkseMessagingInterface*>(
