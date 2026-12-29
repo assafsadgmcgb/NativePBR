@@ -1,6 +1,8 @@
 # NativePBR 开发路线图 · 0.95 至 2.50
 
-本路线图保留原规划、版本依赖和验收目标。规划条目不代表已经交付，实际进展请参阅 [H3 阶段的实现状态与待验收项目](https://github.com/assafsadgmcgb/NativePBR/blob/v0.99-rc-history3/docs/STATUS-0.96-0.99.zh-CN.md)。E01 等编号指开发阶段的实验记录。
+**简体中文** | [English](ROADMAP.en.md) · [首页](../README.md) · [未完成项](STATUS-0.96-0.99.zh-CN.md)
+
+本路线图保留原规划、版本依赖和验收目标。规划条目不代表已经交付，实际进展请参阅 [H3 阶段的实现状态与待验收项目](STATUS-0.96-0.99.zh-CN.md)。E01 等编号指开发阶段的实验记录。
 
 ## 版本导航与依赖
 
@@ -281,3 +283,6 @@ P0 影响正确性、稳定性或发布验收，P1 是核心功能增强，P2 �
 |2.50|跨场景环境光、反射、材质与预算|场景切换、跨类型一致性和综合性能|
 
 <a id="sources"></a>
+## 源码与相关文档
+
+[H3 源码](https://github.com/assafsadgmcgb/NativePBR/tree/v0.99-rc-history3) · [源码构建](../README.md#build) · [未完成项与验收条件](STATUS-0.96-0.99.zh-CN.md)

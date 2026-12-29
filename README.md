@@ -1,5 +1,7 @@
 # NativePBR · Skyrim SE 装备材质与 ENB 光照
 
+**简体中文** | [English](README.en.md)
+
 **当前版本为 0.99 RC History3（H3）**。NativePBR 是一个 SKSE64 插件，为使用兼容 Environment Map 材质的装备提供基于物理的渲染。金属盔甲、皮革、布料可以分别控制粗糙度、反射和遮蔽，也可以叠加清漆、绒毛或雨水。普通装备需要适配模型和贴图，安装插件不会自动转换全部材质。
 
 **[下载 H3 安装包（MO2）](https://github.com/assafsadgmcgb/NativePBR/releases/download/v0.99-rc-history3/NativePBR-0.99-RC-History3-Candidate.zip)** · [H3 发布说明与校验文件](https://github.com/assafsadgmcgb/NativePBR/releases/tag/v0.99-rc-history3) · [全部版本](https://github.com/assafsadgmcgb/NativePBR/releases)
