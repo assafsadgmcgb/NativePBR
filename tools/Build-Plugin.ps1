@@ -85,6 +85,9 @@ $probeHeader = foreach ($entry in 'Capture','Summarize','Prefilter','EnbGgx') {
     'inline constexpr unsigned char dynamicProbe' + $entry + '[] = {' + ($bytes -join ',') + '};'
 }
 [IO.File]::WriteAllLines((Join-Path $objectDirectory 'DynamicProbeBytecode.h'), [string[]]$probeHeader)
+$ssrObject=Join-Path $objectDirectory 'History99.cso'
+& (Join-Path $PSScriptRoot 'Compile-Shader.ps1') -Source (Join-Path $project 'shaders/History99.hlsl') -EntryPoint main -Output $ssrObject -Target cs_5_0 | Out-Null
+[IO.File]::WriteAllText((Join-Path $objectDirectory 'History99.h'), 'inline constexpr unsigned char snapshot99[] = {' + ([IO.File]::ReadAllBytes($ssrObject) -join ',') + '};')
 $compiler = 'cl.exe'
 if ($MsvcRoot) {
     $compiler = Join-Path $MsvcRoot 'bin/Hostx64/x64/cl.exe'
@@ -93,7 +96,11 @@ $compilerArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/W4','/O2','/MT','/LD
     "/Fo$objectDirectory",(Join-Path $project 'src/Plugin.cpp'),(Join-Path $project 'src/MaterialBinding.cpp'),
     (Join-Path $project 'src/LightingSettings.cpp'), (Join-Path $project 'src/TextureReload.cpp'),
     (Join-Path $project 'src/NifMaterialReload.cpp'), (Join-Path $project 'src/DiffuseIrradiance.cpp'),
-    (Join-Path $project 'src/DynamicProbe.cpp'))
+    (Join-Path $project 'src/DynamicProbe.cpp'),
+    (Join-Path $project 'vendor/MinHook/src/buffer.c'),
+    (Join-Path $project 'vendor/MinHook/src/hook.c'),
+    (Join-Path $project 'vendor/MinHook/src/trampoline.c'),
+    (Join-Path $project 'vendor/MinHook/src/hde/hde64.c'))
 $linkerArgs = @('/link',"/OUT:$dll","/IMPLIB:$(Join-Path $objectDirectory 'NativePBR.lib')")
 if ($MsvcRoot) {
     $compilerArgs += "/I$(Join-Path $MsvcRoot 'include')"

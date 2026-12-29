@@ -7,7 +7,7 @@
 namespace NativePbr
 {
     // Elements 1 through 27 of the material-state SRV, in shader order.
-    using LightingValues = std::array<float, 108>;
+    using LightingValues = std::array<float, 112>;
 
     void InitializeLightingSettings();
     bool DynamicProbeRequested();

@@ -8,6 +8,7 @@
 
 #include "MaterialBinding.h"
 #include "EnbTransition90.h"
+#include "Temporal99.h"
 #include "LampAuto90.h"
 #include "RouteTrace60.h"
 #include "BrdfLutData.h"
@@ -19,6 +20,10 @@
 #include "TextureReload.h"
 
 #include <algorithm>
+#include <mutex>
+#include <intrin.h>
+#include "History99.h"
+#include "../vendor/MinHook/include/MinHook.h"
 #include <cstring>
 #include <array>
 #include <atomic>
@@ -37,7 +42,7 @@ namespace NativePbr
         using Microsoft::WRL::ComPtr;
         constexpr UINT layoutSlot = 122;
         constexpr UINT irradianceSlot = layoutSlot - 1;
-        constexpr std::array<UINT, 23> textureSlots{123, 124, 125, 126, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 107, 108, 109, 110, 127, 106, 103, 104, 105};
+        constexpr std::array<UINT, 26> textureSlots{123, 124, 125, 126, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 107, 108, 109, 110, 127, 106, 103, 104, 105, 101, 102, 100};
         constexpr UINT ambientIndex=20, enbSkyIndex=21, iblIndex=22;
         constexpr UINT ggxIndex = 19;
         constexpr UINT historyIndex = 18;
@@ -749,6 +754,7 @@ namespace NativePbr
         }
 
         #include "DrawTrace64.inl"
+        #include "History99.inl"
 
         void SetupMaterial(void* shader, const void* material)
         {
@@ -944,7 +950,7 @@ namespace NativePbr
                     auto environmentView = ViewDescription(environment);
                     bool enbActive = false;
                     if (maps.enbCube && replacement && !views[2] && !edited && lighting[58] == 0.f &&
-                        environmentView.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE &&
+                        (environmentView.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE || !environment) &&
                         !IsHdrEnvironment(environmentView.Format) && !EndsWithAscii(environmentPath, "_ibl.dds") &&
                         (lighting[39] > 0.f ? lighting[39] > 1.f : scale > 0.f) && lighting[1] > 0.f) {
                         if (auto* cube = EnbCubeView(context, device, environmentView)) {
@@ -965,20 +971,52 @@ namespace NativePbr
                             if (maps.enbIndirect && (maps.enbAmbient || maps.enbSky || maps.enbIbl))
                                 lighting[107] += float(Fields80(EnbInnerContext(context),enbBase,views,
                                     maps.enbAmbient,maps.enbSky,maps.enbIbl));
-                            if (views[ambientIndex]) {
+
+                            if (views[ambientIndex] || views[iblIndex] || views[23]) {
                                 static thread_local EnbTransition90 transition;
                                 const auto flag=[enbBase](unsigned offset) {
                                     return *reinterpret_cast<const unsigned*>(enbBase+offset)==1;
                                 };
                                 const unsigned scene=unsigned(flag(0x63b45c)) | (unsigned(flag(0x63b394))<<1);
-                                const auto reject=transition.Reject(GetTickCount64(),scene,flag(0x427cb0));
+                                const auto reject=transition.Reject(GetTickCount64(),scene | (views[ambientIndex] ? 4u : 0u) | (views[iblIndex] ? 8u : 0u),flag(0x427cb0));
                                 lighting[107]+=float(reject<<17);
                             }
                             // ENB generates regular mips. Soften fine details compared to GGX-prefiltered assets.
                             if (!maps.authoredMipCurve) lighting[59] = -0.22f;
-                            lighting[63] = 0.f; // do not box-project an observer-centered cube
+                            // Room maps have independent origins. Only the observer cube skips box projection.
                             enbActive = true;
                         }
+                    }
+                    // SSR belongs to screen-space lighting, including named materials
+                    // using a local probe or an authored cubemap. Do not override that cube.
+                    if (const auto verified=VerifiedEnbBase93(); verified && !MaterialPreviewBypassed()) {
+                        ComPtr<ID3D11DeviceContext> raw;
+                        if(EnbModuleForContext(context))raw=EnbInnerContext(context);
+                        else if(originalViews[0]){
+                            ComPtr<ID3D11Device> owner;
+                            originalViews[0]->GetDevice(&owner);
+                            if(owner)owner->GetImmediateContext(&raw);
+                        }
+                        static bool traced=false;
+                        if(!traced){
+                            History99::Trace("bridge/context",enbActive,EnbModuleForContext(context)!=0);
+                            History99::Trace("raw/filter",raw!=nullptr,maps.enbFilter);
+                            traced=true;
+                        }
+                        if (!enbActive && raw && maps.enbIndirect) {
+                            const auto fields=Fields80(raw.Get(),verified,views,maps.enbAmbient,maps.enbSky,maps.enbIbl);
+                            if(fields){
+                                static thread_local EnbTransition90 transition;
+                                const auto on=[verified](unsigned off){return *reinterpret_cast<const unsigned*>(verified+off)==1;};
+                                const auto scene=unsigned(on(0x63b45c)) | (unsigned(on(0x63b394))<<1) | fields;
+                                const unsigned reject=transition.Reject(GetTickCount64(),scene,on(0x427cb0));
+                                lighting[105]=EnbIndirectWeight(verified);
+                                lighting[107]=float(fields | Features75(verified,true,false,false,false) | (reject<<17));
+                                static thread_local bool seenFields{};
+                                if(!seenFields){History99::Trace("fields",fields,0);seenFields=true;}
+                            }
+                        }
+                        History99::Bind(raw.Get(),verified,views,lighting,maps.enbFilter);
                     }
                     const auto environmentFormat = environmentView.Format;
                     auto* baseView = views[0] ? views[0].Get() : originalViews[0];
@@ -1022,7 +1060,8 @@ namespace NativePbr
                     // Skyrim may bind a default cube or no SRV for an absent asset.
                     if (environmentView.ViewDimension != D3D11_SRV_DIMENSION_TEXTURECUBE ||
                         (!views[2] && SameTexturePath(paths[2], "BSShader_DefCubeMap"))) flags |= useSceneEnvironment;
-                    if ((flags & useSceneEnvironment) != 0 || !IsHdrEnvironment(environmentFormat)) lighting[63] = 0.f;
+                    if (((flags & useSceneEnvironment) != 0 || !IsHdrEnvironment(environmentFormat)) &&
+                        std::none_of(maps.roomReflection.begin(),maps.roomReflection.end(),[](auto s){return !s.empty();})) lighting[63]=0.f;
                     if (debugView > 15) lighting[47] = static_cast<float>(debugView);
                     const bool explicitDiffuse = lighting[48] > 0.f;
                     const float diffuseWeight = explicitDiffuse ? lighting[48] - 1.f :
@@ -1088,6 +1127,7 @@ namespace NativePbr
                             roomMipBits |= lastMip << (4u + i * 5u);
                         }
                         pbr.roomBound = roomMask;
+                        if(!roomMask && (enbActive || (flags & useSceneEnvironment) || !IsHdrEnvironment(environmentFormat)))lighting[63]=0.f;
                         // 4 occupancy bits + 4*5 mip bits fit exactly in a float integer.
                         lighting[97] = static_cast<float>(roomMask | roomMipBits);
                     }
@@ -1135,6 +1175,15 @@ namespace NativePbr
                         }
                     }
                     if (!views[probeDistanceIndex]) lighting[60] = 0.f;
+                    static const bool qa99=GetEnvironmentVariableW(L"NATIVEPBR_QA_HYBRID99",nullptr,0)!=0;
+                    if(qa99){
+                        const unsigned route=(enbActive?1u:0u)|(views[dynamicProbeIndex]?2u:0u)|(pbr.roomBound?4u:0u)|(views[ggxIndex]?8u:0u);
+                        static thread_local unsigned observedRoutes{};
+                        if(!(observedRoutes&(1u<<route))){
+                            observedRoutes|=1u<<route;
+                            History99::Trace("cubeNativeRoomGGX",route,pbr.roomBound);
+                        }
+                    }
                     if (probeScale <= 0.f || lighting[1] <= 0.f)
                         reflectionStatus = "静态与动态镜面反射倍率已关闭";
                     else if ((flags & dynamicProbe) != 0 && wantsProbeSpecular)
@@ -1223,7 +1272,9 @@ namespace NativePbr
                 flags, std::bit_cast<std::uint32_t>(scale)};
             // Drop optional fields before retrying the 0.75 and 0.69 paths.
             while (!BindMaterialState(context, device, state, views, lighting)) {
-                if (views[ambientIndex] || views[enbSkyIndex] || views[iblIndex]) {
+                if (views[23]) {
+                    views[23].Reset();views[24].Reset();views[25].Reset();lighting[109]=lighting[110]=0;
+                } else if (views[ambientIndex] || views[enbSkyIndex] || views[iblIndex]) {
                     views[ambientIndex].Reset();
                     views[enbSkyIndex].Reset();
                     views[iblIndex].Reset();

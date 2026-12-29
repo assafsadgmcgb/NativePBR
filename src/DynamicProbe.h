@@ -4,6 +4,7 @@
 
 namespace NativePbr
 {
+    unsigned RenderGeneration99(unsigned frame) noexcept;
     void ConfigureDynamicProbe(LogFunction log, PatchFunction patch);
     void RequestDynamicProbeHistoryReset() noexcept;
     void ObserveDynamicProbeDraw(ID3D11DeviceContext* context, const void* renderer);

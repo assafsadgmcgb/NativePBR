@@ -10,19 +10,22 @@ struct EnbField80 {
     float skyLoss;
     float3 iblTint;
     float3 ilOverlap;
+    float2 skyContrast;
+    float rejectedHDR;
 };
 
 EnbField80 ReadEnb80(uint features, float2 pixel, float2 motion, float ao, float il)
 {
     EnbField80 f = (EnbField80)0;
     f.iblTint = 1.0;
+    float sceneTrust = 1.0 - float((features >> 17) & 127u)/127.0;
     [branch] if ((features & 16384u) != 0 && all(isfinite(motion))) {
         uint w,h;
         EnbAmbient80.GetDimensions(w,h);
         float2 size = float2(w,h);
         float2 pointPrev = pixel + motion * size;
         // Bits 17..23 encode missing history confidence after a scene reset.
-        float trust = (1.0 - float((features >> 17) & 127u)/127.0) *
+        float trust = sceneTrust *
                       (1.0 - smoothstep(0.002,0.024,length(motion)));
         [branch] if (trust > 0.0 && all(pointPrev >= 1.0) && all(pointPrev < size-1.0)) {
             // Pixel centres are half-integers. Reconstruct fractional history
@@ -49,16 +52,18 @@ EnbField80 ReadEnb80(uint features, float2 pixel, float2 motion, float ao, float
                 float4 a = total / max(confidence,0.0001);
                 trust *= saturate(confidence);
                 f.aoLoss = trust * ao * (1.0 - saturate(a.a));
-                float energy = dot(max(a.rgb,0.0),float3(1.6,3.2,1.2));
-                f.ilCoverage = trust * il * (energy / (1.0 + energy));
+                // Decode after filtering. Only positive energy can replace extra fill.
+                float3 decoded = max(25.0 * a.rgb * a.rgb * a.rgb, 0.0);
+                float energy = dot(decoded,float3(0.2126,0.7152,0.0722));
+                f.ilCoverage = trust * il * (energy / (0.10 + energy));
                 // Chroma can reduce redundant per-channel fill only. Never
                 // add the encoded SSIL texture to the output as radiance.
-                float3 relative = (6.0*max(a.rgb,0.0)+0.05)/(energy+0.05);
+                float3 relative = (decoded+0.05)/(energy+0.05);
                 f.ilOverlap = saturate(f.ilCoverage * clamp(relative,0.7,1.3));
             }
         }
     }
-    // Unlike the SSIL history, SLBlur3 has already been updated in this pass.
+    // Read R only. Long shadows can share this render target.
     [branch] if ((features & 32768u) != 0) {
         float sky = EnbSky80.Load(int3(pixel,0)).r;
         // SLBlur3 is already filtered. Smooth small residual variations only,
@@ -77,11 +82,27 @@ EnbField80 ReadEnb80(uint features, float2 pixel, float2 motion, float ao, float
     }
     [branch] if ((features & 65536u) != 0) {
         // 32x32 SkyBlur2 is an image, not a cubemap. Keep only broad chroma.
-        float3 c = (EnbIbl80.Load(int3(8,8,0)) + EnbIbl80.Load(int3(23,8,0)) +
-                    EnbIbl80.Load(int3(8,23,0)) + EnbIbl80.Load(int3(23,23,0))) * 0.25;
-        float y = dot(c,float3(0.2126,0.7152,0.0722));
-        if (all(isfinite(c)) && y > 0.0001 && y < 256.0)
-            f.iblTint = clamp(c / max(y,0.0001),0.5,1.5);
+        // The four quadrants are image coordinates, not world-space directions.
+        // Filter chroma separately from radiance so one HDR outlier cannot tint the frame.
+        float3 c=0;
+        float4 lum=0;
+        float samples=0;
+        [unroll] for(int q=0;q<4;++q){
+            float3 v=EnbIbl80.Load(int3((q&1)?23:8,(q&2)?23:8,0));
+            float y=dot(v,float3(.2126,.7152,.0722));
+            if(all(isfinite(v)) && all(v>=0) && y>.0001 && y<256){
+                c+=clamp(v/y,.5,1.5);
+                lum[q]=y;
+                samples+=1;
+            }else if(!all(isfinite(v)) || y>=256)f.rejectedHDR=1;
+        }
+        if(samples>=3){
+            f.iblTint=lerp(1.0,c/samples,sceneTrust);
+            if(samples==4){
+                float total=max(.0001,dot(lum,float4(1,1,1,1)));
+                f.skyContrast=float2(dot(lum,float4(1,-1,1,-1)),dot(lum,float4(1,1,-1,-1)))/total;
+            }
+        }
     }
     return f;
 }

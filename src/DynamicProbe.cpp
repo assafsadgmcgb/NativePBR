@@ -650,6 +650,22 @@ namespace NativePbr
         }
     }
 
+    unsigned RenderGeneration99(unsigned frame) noexcept
+    {
+        static thread_local unsigned previousFrame{}, generation{}, epoch{};
+        static thread_local CameraPose previous{};
+        static thread_local const void* cell{};
+        if(generation && frame==previousFrame)return generation;
+        auto pose=ReadCameraPose();
+        const auto* player=CurrentPlayer();
+        const auto* parent=player ? Field<const void*>(player,parentCellOffset) : nullptr;
+        const auto current=requestedHistoryEpoch.load(std::memory_order_acquire);
+        if(!generation || current!=epoch || parent!=cell || frame-previousFrame>1 ||
+           (!previous.state && pose.state) || IsCameraCut(previous,pose))++generation;
+        previous=pose; previousFrame=frame; epoch=current; cell=parent;
+        return generation;
+    }
+
     void ConfigureDynamicProbe(LogFunction log, PatchFunction patch)
     {
         probeLog = log;

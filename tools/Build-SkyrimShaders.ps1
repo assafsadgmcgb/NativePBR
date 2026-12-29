@@ -103,6 +103,7 @@ $source = Replace-Unique $source '    float2 v_TexCoords = input.TexCoords.xy;' 
 '@
 $source = Replace-Unique $source '    float3 v_DiffuseAccumulator = 0;' @'
     __NATIVE_PBR_ALPHA_TEST__
+    float ssrCoverage99 = 1.0;
     bool usePbr = true;
     [branch] if (namedLayout == 0) {
         usePbr = IsNativePbrMask(pbrFlags);
@@ -135,7 +136,7 @@ $source = Replace-Unique $source '    float3 v_DiffuseAccumulator = 0;' @'
         }
         v_OutDiffuse = ShadeSkyrimPbr(baseColor, input.VertexColor.rgb, orm, v_CommonSpaceNormal.xyz, v_ViewDirectionVec,
             v_CommonSpaceVertexPos, input.ProjVertexPos.xy, v_MotionVector, reflection, meshNormal,
-            normalDx, normalDy, v_TexCoords.xy, dot(v_Normal.xyz, v_Normal.xyz), pbrShadows, v_TotalLightCount, pbrShadowCount, pbrBasis, specularMask, pbrState, pbrFlags, expanded93);
+            normalDx, normalDy, v_TexCoords.xy, dot(v_Normal.xyz, v_Normal.xyz), pbrShadows, v_TotalLightCount, pbrShadowCount, pbrBasis, specularMask, pbrState, pbrFlags, expanded93, ssrCoverage99, input.ProjVertexPos.z, dot(PreviousViewProjMatrixUnjittered[3], input.PreviousWorldVertexPos));
     } else {
     float3 v_DiffuseAccumulator = 0;
 '@
@@ -157,8 +158,12 @@ $source = Replace-Unique $source '    float v_EnvMapScale = EnvmapData.x;' '    
 $source = Replace-Unique $source '    float v_HasEnvMapMask = EnvmapData.y;' '    float v_HasEnvMapMask = LiveEnvironmentMaskPresent(pbrFlags);'
 $source = Replace-Unique $source '    float3 v_ReflectionVec = 2 * dot(v_CommonSpaceNormal.xyz, v_ViewDirectionVec.xyz) * v_CommonSpaceNormal.xyz - v_ViewDirectionVec.xyz;' ''
 $source = Replace-Unique $source '    float3 v_EnvMapColor = TexEnvSampler.Sample(EnvSampler, v_ReflectionVec.xyz).xyz * v_EnvMapIntensity;' '    float3 v_EnvMapColor = SampleLiveEnvironment(reflection, pbrFlags) * v_EnvMapIntensity;'
+$ssrLine = '    output.Normal.w = SSRParams.w * smoothstep(v_SpecMaskBegin, v_SpecMaskSpan, v_SpecularPower);'
+$source = Replace-Unique $source $ssrLine ($ssrLine + [Environment]::NewLine + '    output.Normal.w *= ssrCoverage99;')
 $source = Replace-Unique $source '    float3 v_OutDiffuse = v_DiffuseAccumulator.xyz * v_Diffuse.xyz * v_VertexColor.xyz;' '    v_OutDiffuse = v_DiffuseAccumulator.xyz * v_Diffuse.xyz * v_VertexColor.xyz;'
-$source = Replace-Unique $source '    bool usePbr = true;' ($motion.Value + '    bool usePbr = true;')
+$source = Replace-Unique $source '    float ssrCoverage99 = 1.0;
+    bool usePbr = true;' ($motion.Value + '    float ssrCoverage99 = 1.0;
+    bool usePbr = true;')
 $source = Replace-Unique $source '    float FirstPerson = ' ("    }" + [Environment]::NewLine + '    float FirstPerson = ')
 $source = Replace-Unique $source 'input.FogParam.xyz, v_FogAmount)' 'input.FogParam.xyz, input.FogParam.w)'
 [IO.File]::WriteAllText((Join-Path $buildDirectory 'Lighting-pbr.ps.hlsl'), $source)
@@ -347,7 +352,7 @@ foreach ($job in $jobs) {
     $expectedBindings = @($expectedBindings + $lampBindings | Select-Object -Unique)
     $expectedBindings = @($expectedBindings + 'dcl_resource_texture2d (float,float,float,float) t127' | Select-Object -Unique)
     $expectedBindings = @($expectedBindings + 'dcl_resource_texturecube (float,float,float,float) t106' | Select-Object -Unique)
-    foreach ($slot in 103,104,105) {
+    foreach ($slot in 100,101,102,103,104,105) {
         $expectedBindings = @($expectedBindings + "dcl_resource_texture2d (float,float,float,float) t$slot" | Select-Object -Unique)
     }
     if (Compare-Object $expectedBindings $compiledBindings -CaseSensitive) {

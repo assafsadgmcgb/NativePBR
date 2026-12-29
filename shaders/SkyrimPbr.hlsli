@@ -1,5 +1,7 @@
 #include "../../shaders/Lamplighter131.hlsli"
 #include "../../shaders/EnbField80.hlsli"
+#include "../../shaders/Hybrid99.hlsli"
+#include "../../shaders/Trace99.hlsli"
 #if defined(NATIVEPBR_BASIC)
 static const bool PbrAdvancedFeatures = false;
 #else
@@ -204,7 +206,8 @@ float3 PbrEnbFiltered(float3 ray, float roughness, float lod, float3 center, flo
     result = lerp(center, ring * 0.25, weight);
     }
     }
-    return result;
+    // Reject invalid filtered samples without discarding valid black reflections.
+    return all(isfinite(result)) ? result : center;
 }
 
 float LiveEnvironmentScale(uint4 state, uint flags)
@@ -277,6 +280,7 @@ float3 PbrBlendSceneReflection(float3 fallback, float3 ray, float roughness, flo
     const float lod = PbrReflectionMip(roughness, lastMip, footprintLod, 0.0);
     relativeMip = lod / max(lastMip, 1.0);
     const float4 probe = NativePbrSceneProbe.SampleLevel(EnvSampler, ray, lod);
+    if(!all(isfinite(probe)) || probe.a<=0){confidence=0;return fallback;}
     const float coverage = saturate(probe.a);
     confidence = smoothstep(0.08, 0.70, coverage) * saturate(probeWeight);
     const float3 capture = max(0.0, probe.rgb) / max(coverage, 1e-4);
@@ -379,8 +383,9 @@ float3 PbrBlendRoomReflection(float3 fallback, float3 ray, float3 world, float r
             const float3 toMin = world - asfloat(NativePbrMaterialState.Load(17 + 2 * i).xyz);
             const float3 toMax = asfloat(NativePbrMaterialState.Load(18 + 2 * i).xyz) - world;
             const float3 projected = PbrLocalReflectionDirection(ray, toMin, toMax, strength * (1.0 - alpha));
-            sum += w * max(0.0, NativePbrRoomReflection[i].SampleLevel(EnvSampler, projected,
-                PbrReflectionMip(roughness, (float)((roomData >> (4u + i * 5u)) & 31u), footprint, 0.0)).rgb);
+            float3 roomSample = NativePbrRoomReflection[i].SampleLevel(EnvSampler, projected,
+                PbrReflectionMip(roughness, (float)((roomData >> (4u + i * 5u)) & 31u), footprint, 0.0)).rgb;
+            sum += w * (all(isfinite(roomSample)) ? max(0,roomSample) : fallback);
         }
     }
     return fallback * fallbackWeight + sum * scale;
@@ -488,7 +493,7 @@ float3 PbrRainDrops(float3 N, float3 position, float amount)
 
 float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N, float3 V, float3 position,
     float2 lampScreenPosition, float2 pixelMotion, float3 reflection, float3 vertexNormal, float3 normalDx, float3 normalDy, float2 uv,
-    float normalLengthSquared, float4 shadowMask, int lightCount, int shadowCount, float3x3 tangentBasis, float specularMask, uint4 state, uint flags, bool expanded93)
+    float normalLengthSquared, float4 shadowMask, int lightCount, int shadowCount, float3x3 tangentBasis, float specularMask, uint4 state, uint flags, bool expanded93, inout float ssrCoverage99, float pixelDepth99, float previousClipW99)
 {
     float4 sceneTuning = float4(0.0, 1.0, 0.0, 1.0);
     float4 surfaceTuning = float4(0.0, 1.0, 1.0, 1.0);
@@ -658,8 +663,13 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     const float4 probeAndVarianceTuning = extendedSurface ? asfloat(NativePbrMaterialState.Load(16)) : 0.0;
     const float skyDiffuseWeight = probeAndVarianceTuning.z;
     const float substrateNormalLengthSquared = probeAndVarianceTuning.y > 0.0 ? 1.0 : normalLengthSquared;
+    // Increase only existing normal variance during movement. Preserve zero AA,
+    // smooth surfaces, and the authored roughness of static materials.
+    float motionAA99=namedMaterial && all(isfinite(pixelMotion)) ?
+        smoothstep(0.001,0.018,length(pixelMotion)) : 0;
+    glint *= 1.0 - 0.35*motionAA99;
     const PbrView view = PbrPrepareView(
-        PbrFilteredAlphaSquared(material.roughness, normalDx, normalDy, substrateNormalLengthSquared, surfaceExtension.w), dot(N, V));
+        PbrFilteredAlphaSquared(material.roughness, normalDx, normalDy, substrateNormalLengthSquared, surfaceExtension.w*(1+0.25*motionAA99)), dot(N, V));
     const float alpha = sqrt(view.alphaSquared);
     const float filteredRoughness = sqrt(alpha);
     const bool diffuseAmbient = material.occlusion > 0.0 && (any(material.diffuseColor > 0.0) || fuzz.albedo > 0.0);
@@ -753,7 +763,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     float eyeDark = 0.0;
     uint features = 0;
     float aoAmount = 0.0;
-    [branch] if (enb68) {
+    [branch] if (enb68 || namedMaterial) {
         enbOptions = asfloat(NativePbrMaterialState.Load(27));
         features = (uint)enbOptions.w;
         aoAmount = saturate(float((features >> 6) & 255u) / 255.0);
@@ -766,7 +776,25 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                     1.0 - smoothstep(0.38, 1.0, previousGrey);
         }
     }
-    const EnbField80 field80 = ReadEnb80(features,lampScreenPosition,pixelMotion,aoAmount,saturate(enbOptions.y));
+    // Reduce the existing deferred SSR request only. Never create a hit or
+    // sample a later pass; keep the engine fade and let ENB own composition.
+    if (enb68 && namedMaterial && enbOptions.z > 0.0 && isfinite(filteredRoughness)) {
+        float smoothLayer = saturate(max(coatWeight,waterCoverage));
+        ssrCoverage99 = lerp(1.0 - smoothstep(0.28,0.82,filteredRoughness),1.0,smoothLayer);
+    }
+    float4 timing99 = namedMaterial ? asfloat(NativePbrMaterialState.Load(28)) : 0;
+    if(!enb68 && timing99.y>0 && isfinite(filteredRoughness))
+        ssrCoverage99=lerp(1-smoothstep(0.28,0.82,filteredRoughness),1.0,saturate(max(coatWeight,waterCoverage)));
+    float2 hits99=0;
+    float3 layers99=0, travel99=0, sources99=0;
+    // Use the same projection and previous skinned position as motion reprojection.
+    float w99=isfinite(previousClipW99) ? previousClipW99 : 0;
+    float traceTrust99=timing99.y>0 ? timing99.w*saturate(SSRParams.w) : 0;
+    const EnbField80 field80 = ReadEnb80(features,lampScreenPosition,timing99.x>0 ? float2(0,0) : pixelMotion,aoAmount,saturate(enbOptions.y));
+    if(timing99.z==6) return float3(material.occlusion,specularAO,field80.aoLoss);
+    if(timing99.z==7) return float3(field80.skyContrast*.5+.5,field80.rejectedHDR);
+    if(timing99.z==8) return float3(timing99.x,1.0-float((features>>17)&127u)/127.0,timing99.y*timing99.w);
+    float3 removedFill99=0;
     if (debugView == 32) return float3(field80.aoLoss,field80.ilCoverage,field80.skyLoss);
     if (debugView == 33) return 0.5 * field80.iblTint;
     if (debugView == 29) return float3(aoAmount,enbOptions.y,eyeDark);
@@ -936,7 +964,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     const float horizon = saturate(1.0 + dot(reflection, meshNormal));
     const bool specularAmbient = useReflection && specularAO > 0.0 && (horizon > 0.0 || water.weight > 0.0);
     [branch] if (diffuseAmbient || specularAmbient) {
-        const float localReflection = specularAmbient && useCube && !legacyCube ? probeAndVarianceTuning.w : 0.0;
+        const float localReflection = specularAmbient ? saturate(probeAndVarianceTuning.w) : 0.0;
         float indoorSky = 0.0;
         float volumeWeight = 0.0;
         float weightSum = 0.0;
@@ -972,7 +1000,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
             toMin /= max(weightSum, 1e-6);
             toMax /= max(weightSum, 1e-6);
         }
-        const float projectionWeight = volumeWeight * localReflection;
+        const float projectionWeight = enbCube || legacyCube || !useCube ? 0 : volumeWeight * localReflection;
         const float probeLastMip = (flags & DynamicProbe) != 0 ? PbrSceneProbeLastMip() : 0.0;
         float3 weight = PbrEnvironmentWeight(material.f0, dfg);
         float3 diffuseWeight = weight;
@@ -1016,6 +1044,8 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                 float overlap = aoAmount * (1.0 - material.occlusion);
                 float skyBudget = (features & 3u) == 3u ?
                     ((features & 32768u) != 0 ? 0.10*skyOccluded : 0.10) : 0.0;
+                // Only charge the sky cap for loss not already covered by material AO.
+                skyBudget *= 1.0 - saturate(overlap);
                 const float cap = (1.45 - 0.45 * overlap - skyBudget) * dot(max(0.0, ambient), luma67);
                 bounce *= min(1.0, cap / max(level, 1e-4));
                 // Reduce only the additional lift where ENB supplies occlusion
@@ -1024,7 +1054,8 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                 // so a dark corner cannot consume the same bounce twice.
                 float3 budget = (1.0-0.55*field80.aoLoss) * (1.0-0.35*field80.ilOverlap) *
                                 (1.0-0.35*skyOccluded);
-                bounce -= max(0.0,bounce-ambient) * (1.0-budget);
+                removedFill99=max(0.0,bounce-ambient)*(1.0-saturate(budget));
+                bounce-=removedFill99;
                 irradiance = lerp(ambient, bounce, lerp(0.16, 0.06, saturate(enbOptions.y)) * saturate(diffuseProbeWeight) * saturate(32.0 * level));
             } else [branch] if (useDiffuseProbe) {
                 // At GGX roughness 1 the reflected directions have a uniform
@@ -1100,7 +1131,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                 [branch] if (enbOptions.z > 0.0)
                     radiance = PbrEnbFiltered(normalize(staticRay), material.roughness, lod, radiance, enbOptions.z);
                 radiance *= cubeGain;
-                fallback = width == 1 && height == 1 && all(radiance == 0.0);
+                fallback = !all(isfinite(radiance)) || (width == 1 && height == 1 && all(radiance == 0.0));
                 if (debugView == 15 && !fallback) {
                     const float relativeMip = lod / max(lastMip, 1.0);
                     mipDebug.rg = legacyCube ? float2(0.0, relativeMip) : float2(relativeMip, 0.0);
@@ -1163,7 +1194,10 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                 baseSkyWeight, skyLastMip);
             const float3 staticRadiance = radiance + skyRadiance + fill / max(1.0, strength);
             const bool useProbe = (flags & DynamicProbe) != 0 && probeSpecularWeight > 0.0;
-            const float probeWeight = probeSpecularWeight * probeOpacity;
+            // Preserve local radiance inside the box. A moving observer probe never
+            // supplies more than its uncovered fraction plus a small near-field term.
+            const float roomShare99=1-roomFallbackWeight;
+            const float probeWeight = saturate(probeSpecularWeight * probeOpacity) * (1-0.8*roomShare99);
             const float sceneLuminance = dot(max(0.0, ambient + localBounce), float3(0.2126, 0.7152, 0.0722));
             float3 reflectedLight = staticRadiance;
             float confidence = 0.0;
@@ -1183,7 +1217,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                     dot(max(0.0, lighting.diffuseIrradiance), luminanceWeights)));
                 // Keep the synthetic metal fill out of occluded crevices.
                 const float cavity = (features & 32u) != 0 ? sqrt(saturate(specularAO)) : 1.0;
-                const float fill = metallic * cavity * (1.0 - 0.5 * field80.aoLoss - 0.3 * field80.skyLoss) * PbrLowLightMetalFill(lightLevel, darkMetal) * (enbCube ? 0.35 - 0.15 * eyeDark : 1.0);
+                const float fill = metallic * cavity * (1.0 - 0.5 * field80.aoLoss - 0.3 * field80.skyLoss * saturate(0.5 + 0.5 * probeDirection.z)) * PbrLowLightMetalFill(lightLevel, darkMetal) * (enbCube ? 0.35 - 0.15 * eyeDark : 1.0);
                 [branch] if (fill > 0.0) {
                     // A broad virtual environment retains shape without requiring another texture.
                     const float band = saturate(0.5 + dot(probeDirection, float3(0.32, -0.20, 0.59)));
@@ -1193,6 +1227,20 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
             }
             // Only tint the rough conductor lobe, with no gain on neutral IBL.
             reflectedLight *= lerp(1.0,field80.iblTint,0.16 * metallic * material.roughness * (1.0-field80.skyLoss));
+            [branch] if (timing99.y>0 && namedMaterial && (!fallback || confidence>0)) {
+                float trust99 = timing99.w;
+                reflectedLight=Hybrid99(reflectedLight,lampScreenPosition,pixelDepth99,pixelMotion,
+                    material.roughness,trust99,hits99);
+                reflectedLight=Trace99(reflectedLight,lampScreenPosition,pixelDepth99,pixelMotion,
+                    material.roughness,traceTrust99,mul(PreviousViewProjMatrixUnjittered,float4(probeDirection,0)),
+                    w99,layers99.x,travel99.x);
+                hits99*=1-layers99.x;
+                hits99.x+=layers99.x;
+                lowLightMetalReflection *= 1-saturate(hits99.x+hits99.y);
+            }
+            float remaining99=1-saturate(hits99.x+hits99.y);
+            sources99=remaining99*float3(enbCube?(1-confidence)*roomFallbackWeight:0,
+                confidence,(1-confidence)*roomShare99);
             float3 environmentSpecular = (reflectedLight + lowLightMetalReflection) * baseWeight;
             const bool showComponents = debugView == 13 || debugView == 14;
             if (debugView == 19) skyDebug = skyRadiance * (1.0 - confidence) * baseWeight;
@@ -1209,6 +1257,10 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                     float coatMip;
                     coatLight = PbrBlendSceneReflection(coatFallback, coatMirror, coatRoughness,
                         sceneLuminance, probeWeight, probeGain, probeFootprintLod, probeLastMip, coatConfidence, coatMip);
+                }
+                if(traceTrust99>0){
+                    coatLight=Trace99(coatLight,lampScreenPosition,pixelDepth99,pixelMotion,coatRoughness,
+                        traceTrust99,mul(PreviousViewProjMatrixUnjittered,float4(coatMirror,0)),w99,layers99.y,travel99.y);
                 }
                 const float3 coatReflectance = PbrEnvironmentWeight(coat.f0.xxx,
                     PbrMaterialDfg(coat.view.NoV, coatRoughness, integrated));
@@ -1259,6 +1311,10 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
                     float mip;
                     light = PbrBlendSceneReflection(source, ray, roughness, sceneLuminance,
                         probeWeight, probeGain, probeFootprintLod, probeLastMip, confidence, mip);
+                }
+                if(traceTrust99>0){
+                    light=Trace99(light,lampScreenPosition,pixelDepth99,pixelMotion,roughness,
+                        traceTrust99,mul(PreviousViewProjMatrixUnjittered,float4(ray,0)),w99,layers99.z,travel99.z);
                 }
                 const float waterHorizon = saturate(1.0 + dot(ray, meshNormal));
                 const float3 factor = PbrEnvironmentWeight(water.f0.xxx, PbrMaterialDfg(water.view.NoV, roughness, integrated)) *
@@ -1338,6 +1394,14 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     if (debugView == 24) return finalLoss;
     if (debugView == 18) return float3(diffuseLoss, PbrDiagnosticLuminance(finalLoss), 0.0);
     if (debugView == 7) return peak > finalCeiling ? float3(1.0, 0.0, 1.0) : 0.0;
+    // Keep the existing engine fade. Reserve the largest layer share once.
+    ssrCoverage99*=1-saturate(max(layers99.x,max(coatWeight*layers99.y,water.weight*layers99.z)));
+    if(timing99.z==9) return removedFill99/(.05+removedFill99);
+    if(timing99.z==5) return sources99;
+    if(timing99.z==3) return step(.0005,layers99);
+    if(timing99.z==4) return saturate(travel99*3);
+    if(timing99.z==2) return float3(field80.aoLoss,field80.ilCoverage,field80.skyLoss);
+    if(timing99.z==1) return float3(saturate(8*hits99.x),saturate(8*hits99.y),1-saturate(hits99.x+hits99.y));
     return finalOutput;
 }
 

@@ -1,4 +1,4 @@
-// Requires the module hash and context gate in EnbCube.inl.
+// Requires a verified module and an immediate context from the rendering device.
 // The renderer owns all inputs. The binding holds references for one draw only.
 static ID3D11ShaderResourceView* FieldView80(uintptr_t base, uintptr_t slot,
     ID3D11Device* owner, DXGI_FORMAT format, UINT width, UINT height)
@@ -26,7 +26,7 @@ static ID3D11ShaderResourceView* FieldView80(uintptr_t base, uintptr_t slot,
 static unsigned Fields80(ID3D11DeviceContext* inner,uintptr_t base,ShaderViews& views,
     bool ambient,bool sky,bool ibl)
 {
-    if (!base || !inner || !views[2]) return 0;
+    if (!base || !inner) return 0;
     const auto enabled=[base](uintptr_t rva){return *reinterpret_cast<const unsigned*>(base+rva)==1;};
     if (!enabled(0x2319d0) || !enabled(0x63bea0)) return 0;
     ComPtr<ID3D11Device> device;
