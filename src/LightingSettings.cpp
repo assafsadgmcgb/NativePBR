@@ -133,6 +133,7 @@ namespace NativePbr
             unsigned sceneOutput = 0;
             bool forceManualBaseSrgb = false;
             bool separateVertexOcclusion = false;
+            bool exteriorFill = true, exteriorAA = true, expandedMeshLights = true;
             bool enbCube = true;
             bool enbExposure = true, enbIndirect = true, enbFilter = true;
             bool enbGgx = true, enbLamp = true, enbMaterials = true;
@@ -468,6 +469,9 @@ namespace NativePbr
                 }
                 if (section == "Compatibility") {
                     if (raw == "0" || raw == "1") {
+                        if (key == "NativeMeshLights") result.expandedMeshLights = raw == "1";
+                        if (key == "ExteriorPbrFill") result.exteriorFill = raw == "1";
+                        if (key == "UpscaledMaterialAA") result.exteriorAA = raw == "1";
                         if (key == "EnbExposureResponse") result.enbExposure = raw == "1";
                         if (key == "EnbIndirectBalance") result.enbIndirect = raw == "1";
                         if (key == "EnbGgxPrefilter") result.enbGgx = raw == "1";
@@ -610,6 +614,9 @@ namespace NativePbr
                 << "\nEnbSkylightField=" << (values.enbSky ? '1' : '0')
                 << "\nEnbIblTint=" << (values.enbIbl ? '1' : '0')
                 << "\nEnbReflectionFilter=" << (values.enbFilter ? '1' : '0')
+                << "\nNativeMeshLights=" << (values.expandedMeshLights ? '1' : '0')
+                << "\nExteriorPbrFill=" << (values.exteriorFill ? '1' : '0')
+                << "\nUpscaledMaterialAA=" << (values.exteriorAA ? '1' : '0')
                 << "\nEnbDynamicCubemap=" << (values.enbCube ? '1' : '0')
                 << "\nPreserveEnbShaders=" << (values.preserveEnbShaders ? '1' : '0')
                 << "\nLamplighterMaterialRoute=" << (values.lamplighterMaterialRoute ? '1' : '0')
@@ -1699,6 +1706,7 @@ namespace NativePbr
             ULONGLONG lastRefresh = 0;
             std::uint64_t revision = 0;
             float moisture = 0.f;
+            unsigned daylight{};
             std::array<SceneExposureTransition, 3> sceneTransitions;
             bool bypass = false;
         };
@@ -1718,6 +1726,7 @@ namespace NativePbr
             }
             snapshot.values = neutral;
             snapshot.roomReflection = {};
+            snapshot.daylight = 0;
             if (!snapshot.bypass) {
                 const auto scene = ReadScene();
                 snapshot.values[53] = scene.kind == SceneKind::exterior ? 1.f : 0.f;
@@ -1731,6 +1740,8 @@ namespace NativePbr
                 } else if (scene.kind == SceneKind::exterior) {
                     const float weight = SmoothStep(5.f, 8.f, scene.hour) * (1.f - SmoothStep(17.f, 20.f, scene.hour));
                     const float step = std::round(weight * 128.f) / 128.f;
+                    if (snapshot.settings.exteriorFill && std::isfinite(step))
+                        snapshot.daylight = static_cast<unsigned>(std::clamp(step,0.f,1.f)*255.f+0.5f);
                     for (std::size_t index = 0; index < 3; ++index)
                         snapshot.values[index] = std::lerp(night[index], day[index], step);
                     snapshot.values[15] = std::lerp(night[3], day[3], step);
@@ -1768,6 +1779,9 @@ namespace NativePbr
         if (maskPath.empty() && !maps) return snapshot.values;
         auto result = ResolveMaterialLighting(snapshot.settings, snapshot.bypass, snapshot.values, maskPath, maps, baseTexture, nifLayers);
         if (maps) {
+            maps->expandedMeshLights = snapshot.settings.expandedMeshLights && !snapshot.bypass;
+            maps->daylight = snapshot.daylight;
+            maps->exteriorAA = snapshot.settings.exteriorAA && snapshot.values[53] > 0.f;
             maps->enbCube = !snapshot.bypass && snapshot.settings.enbCube;
             maps->enbExposure = snapshot.settings.enbExposure;
             maps->enbIndirect = snapshot.settings.enbIndirect;

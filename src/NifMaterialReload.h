@@ -36,7 +36,8 @@ namespace NativePbr
         const std::vector<NifMaskOverride>& edits);
     std::optional<std::vector<InspectedNifMaterial>> InspectNifMaterials(const std::wstring& path);
     void ObserveOpenedNif(void* file) noexcept;
-    void InitializeNifMaterialReload();
+    using CacheLog = void (*)(const char*);
+    void InitializeNifMaterialReload(void (*maintenance)(CacheLog) = nullptr, CacheLog report = nullptr);
     bool HasNifMaterialOverrides();
     bool SameTexturePath(std::string_view first, std::string_view second);
 

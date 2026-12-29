@@ -34,6 +34,8 @@ namespace NativePbr
         bool enbExposure = false, enbIndirect = false, enbFilter = false;
         bool enbGgx = false, enbLamp = false, enbMaterials = false;
         bool enbAmbient = false, enbSky = false, enbIbl = false;
+        unsigned daylight = 0;
+        bool exteriorAA = false, expandedMeshLights = false;
         bool enbCube = false, authoredMipCurve = false;
         bool useNifEmissive = false;
         bool deriveFuzzWeight = false, deriveCoatWeight = false;

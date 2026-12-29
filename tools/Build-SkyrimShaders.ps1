@@ -23,6 +23,14 @@ function Replace-Unique([string]$Source, [string]$Before, [string]$After) {
     $Source.Replace($Before, $After)
 }
 
+$geometry = [IO.File]::ReadAllText((Join-Path $sourceRoot 'include/ConstantBuffers.h'))
+$geometry = Replace-Unique $geometry '    float2 NumLightNumShadowLight' @'
+    float4 ExpandedPosition[25] : packoffset(c30);
+    float4 ExpandedColor[25] : packoffset(c55);
+    float4 ExpandedCount : packoffset(c80);
+    float2 NumLightNumShadowLight
+'@
+[IO.File]::WriteAllText((Join-Path $buildDirectory 'Geometry93.h'), $geometry)
 $source = [IO.File]::ReadAllText((Join-Path $sourceRoot 'BSLightingShader.ps.hlsl'))
 $source = Replace-Unique $source 'PS_OUTPUT PSMain(PS_INPUT input)' @'
 #include "../../shaders/SkyrimPbr.hlsli"
@@ -51,8 +59,17 @@ $source = Replace-Unique $source '    int v_TotalLightCount = min(7, NumLightNum
     const float v_OutAlpha = input.VertexColor.w * MaterialData.z * v_Diffuse.w;
 #endif
 #endif
-    int v_TotalLightCount = min(7, NumLightNumShadowLight.x);
+    bool expanded93 = false;
+    [branch] if (namedLayout != 0 && (pbrState.y & 2304u) == 2048u) {
+        float2 n = ExpandedCount.xy;
+        expanded93 = all(isfinite(n)) && n.x >= 1 && n.x <= 25 &&
+            n.y >= 0 && n.y <= min(n.x,4.0) && all(n == floor(n)) &&
+            asuint(ExpandedCount.z) == (uint)n.x;
+    }
+    int v_TotalLightCount = expanded93 ? (int)ExpandedCount.x : min(7, NumLightNumShadowLight.x);
 '@
+$source = Replace-Unique $source '    int v_ShadowLightCount = min(4, NumLightNumShadowLight.y);' '    int v_ShadowLightCount = expanded93 ? (int)ExpandedCount.y : min(4, NumLightNumShadowLight.y);'
+
 $source = Replace-Unique $source '    float v_OutAlpha = input.VertexColor.w * MaterialData.z * v_Diffuse.w;' @'
 #if !defined(DO_ALPHA_TEST)
     float v_OutAlpha = input.VertexColor.w * MaterialData.z * v_Diffuse.w;
@@ -69,6 +86,7 @@ $source = Replace-Unique $source '    PS_OUTPUT output;' @'
     const bool hasPbrState = pbrState.x == 0x4E504252;
     const uint pbrFlags = hasPbrState ? pbrState.z : 0;
     const uint namedLayout = hasPbrState ? (pbrState.y & 255u) : 0;
+    const float pbrMipBias = namedLayout && (pbrState.y & 1024u) ? 0.5 : 0.0;
 '@
 $source = Replace-Unique $source '    float2 v_TexCoords = input.TexCoords.xy;' @'
     float2 v_TexCoords = input.TexCoords.xy;
@@ -89,7 +107,7 @@ $source = Replace-Unique $source '    float3 v_DiffuseAccumulator = 0;' @'
     [branch] if (namedLayout == 0) {
         usePbr = IsNativePbrMask(pbrFlags);
     }
-    const float4 maskChannels = SampleEnvironmentMask(v_TexCoords.xy, namedLayout, pbrFlags);
+    const float4 maskChannels = SampleEnvironmentMask(v_TexCoords.xy, namedLayout, pbrFlags, pbrMipBias);
     const float3 orm = namedLayout == 2 ? maskChannels.bgr : namedLayout == 3 ? maskChannels.brg : maskChannels.rgb;
     const float specularMask = namedLayout == 3 ? maskChannels.a : 1.0;
     const float3 reflection = reflect(-v_ViewDirectionVec, v_CommonSpaceNormal.xyz);
@@ -117,7 +135,7 @@ $source = Replace-Unique $source '    float3 v_DiffuseAccumulator = 0;' @'
         }
         v_OutDiffuse = ShadeSkyrimPbr(baseColor, input.VertexColor.rgb, orm, v_CommonSpaceNormal.xyz, v_ViewDirectionVec,
             v_CommonSpaceVertexPos, input.ProjVertexPos.xy, v_MotionVector, reflection, meshNormal,
-            normalDx, normalDy, v_TexCoords.xy, dot(v_Normal.xyz, v_Normal.xyz), pbrShadows, v_TotalLightCount, pbrShadowCount, pbrBasis, specularMask, pbrState, pbrFlags);
+            normalDx, normalDy, v_TexCoords.xy, dot(v_Normal.xyz, v_Normal.xyz), pbrShadows, v_TotalLightCount, pbrShadowCount, pbrBasis, specularMask, pbrState, pbrFlags, expanded93);
     } else {
     float3 v_DiffuseAccumulator = 0;
 '@
@@ -126,7 +144,7 @@ $source = Replace-Unique $source '            int v_ShadowMaskOffset = (int) dot
 $source = Replace-Unique $source '            v_ShadowedFactor = dot(v_ShadowMask.xyzw, M_IdentityMatrix[v_ShadowMaskOffset].xyzw);' '            v_ShadowedFactor = v_ShadowMask[v_ShadowMaskOffset];'
 $source = Replace-Unique $source '    float v_EnvMapMask = TexEnvMaskSampler.Sample(EnvMaskSampler, v_TexCoords.xy).x;' '    float v_EnvMapMask = orm.r;'
 $source = $source.Replace('TexDiffuseSampler.Sample(DiffuseSampler, v_TexCoords.xy)', 'SampleLiveDiffuse(v_TexCoords.xy, pbrFlags)')
-$source = $source.Replace('TexNormalSampler.Sample(NormalSampler, v_TexCoords.xy)', 'SampleLiveNormal(v_TexCoords.xy, pbrFlags)')
+$source = $source.Replace('TexNormalSampler.Sample(NormalSampler, v_TexCoords.xy)', 'SampleLiveNormal(v_TexCoords.xy, pbrFlags, pbrMipBias)')
 $source = Replace-Unique $source '    float4 v_Diffuse = SampleLiveDiffuse(v_TexCoords.xy, pbrFlags).xyzw;' @'
     float4 v_Diffuse = SampleLiveDiffuse(v_TexCoords.xy, pbrFlags).xyzw;
 #if !defined(NATIVEPBR_BASIC)
@@ -213,7 +231,8 @@ if ($ReferenceShaderDirectory) {
 $validated = [Collections.Generic.List[IO.FileInfo]]::new()
 $techniqueManifest = [Collections.Generic.List[string]]::new()
 $compilerScript = Join-Path $PSScriptRoot 'Compile-Shader.ps1'
-if ($VerifyStaged) { & $compilerScript -LoadCompilerOnly }
+& $compilerScript -LoadCompilerOnly
+$jobs = [Collections.Generic.List[object]]::new()
 foreach ($technique in ($techniques.Keys | Sort-Object)) {
     if ($ReferenceShaderDirectory) {
         $shaderId = $techniques[$technique]
@@ -252,13 +271,31 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
             '#include "../../shaders/NativePBR.hlsli"',
             '#include "../../vendor/aers/Lighting/include/Defines.h"',
             '#include "../../vendor/aers/Lighting/include/InputOutput.h"',
-            '#include "../../vendor/aers/Lighting/include/ConstantBuffers.h"',
+            '#include "Geometry93.h"',
             '#include "Lighting-pbr.ps.hlsl"'
         )
         [IO.File]::WriteAllLines($file, $wrapper)
         $temporary = Join-Path $buildDirectory "$shaderId.cso"
-        & $compilerScript -Source $file -EntryPoint PSMain -Output $temporary | Out-Null
     }
+    $jobs.Add([pscustomobject]@{ Shader=$shaderId; Technique=$technique; Path=$temporary; InputFile=$file; Original=$original })
+}
+if (!$VerifyStaged) {
+    # Build independent files together. No DLL or installed shader is changed on a partial build.
+    $results = @($jobs | ForEach-Object -Parallel {
+        try {
+            [NativePbr.ShaderCompiler]::Compile($_.InputFile,'PSMain',$_.Path,'ps_5_0')
+            'ok'
+        } catch { $_.Exception.Message }
+    } -ThrottleLimit 6)
+    if ($results.Count -ne $jobs.Count -or @($results | Where-Object { $_ -ne 'ok' }).Count) {
+        throw ($results | Where-Object { $_ -ne 'ok' } | Select-Object -First 2 | Out-String)
+    }
+}
+foreach ($job in $jobs) {
+    $original=$job.Original
+    $temporary=$job.Path
+    $technique=$job.Technique
+    $shaderId=$job.Shader
     $compiled = [IO.File]::ReadAllBytes($temporary)
     $compatible = $true
     foreach ($signature in @('ISGN', 'OSGN')) {
@@ -300,6 +337,9 @@ foreach ($technique in ($techniques.Keys | Sort-Object)) {
         )
     }
     $expectedBindings = if ($ReferenceShaderDirectory) { $originalBindings } else { $originalBindings + $nativePbrBindings }
+    $expectedBindings = @($expectedBindings | ForEach-Object {
+        if ($_ -ceq 'dcl_constantbuffer CB2[30], dynamicIndexed') { 'dcl_constantbuffer CB2[81], dynamicIndexed' } else { $_ }
+    })
     $lampBindings = @('dcl_constantbuffer CB13[348], dynamicIndexed',
         'dcl_resource_texture2d (float,float,float,float) t33',
         'dcl_resource_buffer (float,float,float,float) t34',

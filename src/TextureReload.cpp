@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <cstdio>
 
 namespace NativePbr
 {
@@ -432,6 +433,7 @@ namespace NativePbr
             std::uint64_t attempted = 0;
             ComPtr<ID3D11ShaderResourceView> current;
             bool resourceAttempted = false, fromResource = false;
+            ULONGLONG lastUse{};
         };
 
         struct WatchedTexture
@@ -443,6 +445,7 @@ namespace NativePbr
             std::optional<Stamp> lastObserved;
             std::optional<Stamp> loaded;
             std::uint64_t revision = 0;
+            ULONGLONG received{};
             std::shared_ptr<FileBytes> contents;
             std::vector<TextureView> views;
         };
@@ -541,6 +544,7 @@ namespace NativePbr
                 file.loaded = stamp;
                 ++file.revision;
             }
+            file.received = GetTickCount64();
             file.contents = std::move(contents);
             file.requested = false;
         }
@@ -553,11 +557,10 @@ namespace NativePbr
                 {
                     std::lock_guard lock(cache.mutex);
                     const auto now = GetTickCount64();
-                    std::erase_if(cache.textures, [now](const auto& entry) {
-                        return now - entry.second->lastUse > keepMilliseconds;
-                    });
                     for (const auto& entry : cache.textures) {
-                        if (!entry.second->path.empty()) files.push_back(entry.second);
+                        const auto& file = entry.second;
+                        // Only active paths need a half-second filesystem poll.
+                        if (!file->path.empty() && now - file->lastUse < 5000) files.push_back(file);
                     }
                 }
                 for (const auto& file : files) PollFile(cache, *file);
@@ -573,6 +576,47 @@ namespace NativePbr
             if (cache.polling || now < cache.nextPoll) return;
             cache.nextPoll = now + pollMilliseconds;
             cache.polling = TrySubmitThreadpoolCallback(PollTextures, &cache, nullptr) != FALSE;
+        }
+    }
+
+    // The NIF worker drives expiration even when the last named draw has ended.
+    // Move ownership out of the mutex before releasing potentially large allocations.
+    void MaintainTextureCache(void (*report)(const char*))
+    {
+        auto& cache = TextureCache();
+        std::vector<std::shared_ptr<WatchedTexture>> expired;
+        std::vector<std::shared_ptr<FileBytes>> bytes;
+        std::vector<TextureView> views;
+        size_t paths{}, live{}, resident{};
+        {
+            std::lock_guard lock(cache.mutex);
+            const auto now = GetTickCount64();
+            std::erase_if(cache.textures,[&](auto& item){
+                auto& file = *item.second;
+                // An upload or poll may still be using a reference to this entry.
+                if (item.second.use_count() == 1) {
+                    if (now-file.lastUse > keepMilliseconds) {
+                        expired.push_back(item.second);
+                        return true;
+                    }
+                    if (file.contents && now-file.received > 5000) bytes.push_back(std::move(file.contents));
+                    std::erase_if(file.views,[&](TextureView& view) {
+                        if (now-view.lastUse <= keepMilliseconds) return false;
+                        views.push_back(std::move(view));
+                        return true;
+                    });
+                }
+                if (file.contents) resident += file.contents->size();
+                for (const auto& v:file.views) live += v.current.Get()!=nullptr;
+                return false;
+            });
+            paths = cache.textures.size();
+        }
+        if (report) {
+            char line[192]{};
+            std::snprintf(line,sizeof(line),"Cache93 DDS paths=%zu live=%zu cpuBytes=%zu expired=%zu\n",
+                paths,live,resident,expired.size());
+            report(line);
         }
     }
 
@@ -618,6 +662,7 @@ namespace NativePbr
                 file->views.push_back({ key });
                 view = file->views.end() - 1;
             }
+            view->lastUse = file->lastUse;
             if (!file->contents && ((loadOnFirstUse && !file->loaded) || view->attempted != file->revision)) {
                 file->requested = true;
             }

@@ -253,6 +253,7 @@ namespace NativePbr
         }
 
         #include "EnbCube.inl"
+        #include "MeshLights93.inl"
         #include "Ggx75.inl"
         #include "EnbField80.inl"
 
@@ -897,6 +898,8 @@ namespace NativePbr
             const char* reflectionStatus = "";
             const char* emissionStatus = "";
             PbrDrawDiagnostic pbr{};
+            unsigned sceneBits = 0;
+            bool expandedMeshLights = false;
             if (edited) {
                 scale = edited->scale;
                 if (!edited->environmentMap || (!sourcePaths[2].empty() && edited->paths[2].empty())) scale = 0.f;
@@ -930,6 +933,13 @@ namespace NativePbr
                         else if (EndsWithAscii(path, "_coat_n.dds")) layers.coatNormal = path;
                     }
                     lighting = GetLightingValues(maskPath, &maps, diffusePath, layers);
+                    // Keep the low byte for the mask and bits 8/9 for Lamplighter.
+                    if (!MaterialPreviewBypassed() && VerifiedEnbBase93()) {
+                        static const bool upscaler = GetModuleHandleW(L"SkyrimUpscaler.dll") != nullptr;
+                        if (maps.exteriorAA && upscaler) sceneBits |= 1024u;
+                        sceneBits |= maps.daylight << 16;
+                        expandedMeshLights = maps.expandedMeshLights;
+                    }
                     auto* environment = views[2] ? views[2].Get() : originalViews[2];
                     auto environmentView = ViewDescription(environment);
                     bool enbActive = false;
@@ -1191,6 +1201,12 @@ namespace NativePbr
                 if (provider) provider->GetDesc(&desc);
                 lampLights = desc.ByteWidth == 348 * 16;
             }
+            if (!lampLights && expandedMeshLights && MeshLightsReady93(context)) {
+                sceneBits |= 2048u;
+                static thread_local bool reportedMeshLights{};
+                if (!std::exchange(reportedMeshLights,true) && logMessage)
+                    logMessage("NativePBR Mesh93: verified 1.6.0 and 1696-byte b2; count validated in PS.\n");
+            }
             if (traceThisMaterial) {
                 traceLampLights = lampLights;
                 traceScreen90=screenOnly;
@@ -1203,7 +1219,7 @@ namespace NativePbr
                     logMessage(line);
                 }
             }
-            const MaterialState state{layoutMagic, static_cast<std::uint32_t>(layout) | (lampLights ? (screenOnly ? 768u : 256u) : 0u),
+            const MaterialState state{layoutMagic, static_cast<std::uint32_t>(layout) | (layout != MaskLayout::none ? sceneBits : 0u) | (lampLights ? (screenOnly ? 768u : 256u) : 0u),
                 flags, std::bit_cast<std::uint32_t>(scale)};
             // Drop optional fields before retrying the 0.75 and 0.69 paths.
             while (!BindMaterialState(context, device, state, views, lighting)) {

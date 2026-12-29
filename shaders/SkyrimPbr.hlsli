@@ -109,11 +109,11 @@ float2 PbrHeightUV(float2 uv, float3 tangentView)
     return result;
 }
 
-float4 SampleEnvironmentMask(float2 uv, uint namedLayout, uint flags)
+float4 SampleEnvironmentMask(float2 uv, uint namedLayout, uint flags, float mipBias)
 {
     float4 result;
     [branch] if (namedLayout != 0 || (flags & LiveMask) != 0) {
-        result = NativePbrLinearMask.Sample(EnvMaskSampler, uv);
+        result = NativePbrLinearMask.SampleBias(EnvMaskSampler, uv, mipBias);
     } else {
         result = TexEnvMaskSampler.Sample(EnvMaskSampler, uv);
     }
@@ -131,13 +131,13 @@ float4 SampleLiveDiffuse(float2 uv, uint flags)
     return value;
 }
 
-float4 SampleLiveNormal(float2 uv, uint flags)
+float4 SampleLiveNormal(float2 uv, uint flags, float mipBias)
 {
     float4 value;
     [branch] if ((flags & LiveNormal) != 0) {
-        value = NativePbrLiveNormal.Sample(NormalSampler, uv);
+        value = NativePbrLiveNormal.SampleBias(NormalSampler, uv, mipBias);
     } else {
-        value = TexNormalSampler.Sample(NormalSampler, uv);
+        value = TexNormalSampler.SampleBias(NormalSampler, uv, mipBias);
     }
     [branch] if ((flags & ExtendedSurface) != 0) {
         const float encoding = asfloat(NativePbrMaterialState.Load(13).z);
@@ -488,7 +488,7 @@ float3 PbrRainDrops(float3 N, float3 position, float amount)
 
 float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N, float3 V, float3 position,
     float2 lampScreenPosition, float2 pixelMotion, float3 reflection, float3 vertexNormal, float3 normalDx, float3 normalDy, float2 uv,
-    float normalLengthSquared, float4 shadowMask, int lightCount, int shadowCount, float3x3 tangentBasis, float specularMask, uint4 state, uint flags)
+    float normalLengthSquared, float4 shadowMask, int lightCount, int shadowCount, float3x3 tangentBasis, float specularMask, uint4 state, uint flags, bool expanded93)
 {
     float4 sceneTuning = float4(0.0, 1.0, 0.0, 1.0);
     float4 surfaceTuning = float4(0.0, 1.0, 1.0, 1.0);
@@ -832,7 +832,11 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     [loop] for (int light = 0; light < lightCount+extraLights; ++light) {
         float4 pointPosition;
         float3 pointColor;
-        if (light < lightCount) {
+        [branch] if (expanded93) {
+            pointPosition=ExpandedPosition[min(light,24)];
+            pointColor=ExpandedColor[min(light,24)].rgb;
+            if (!all(isfinite(pointPosition)) || !all(isfinite(pointColor)) || !any(pointColor)) continue;
+        } else if (light < lightCount) {
             pointPosition=PointLightPosition[min(light,6)];
             pointColor=PointLightColor[min(light,6)].rgb;
         } else {
@@ -852,7 +856,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
         }
         float visibility = 1.0;
 #if defined(SHADOW_DIR) || defined(DEFSHADOW)
-        if (light < shadowCount) {
+        if (light < min(4, shadowCount)) {
             const int index = clamp((int)ShadowLightMaskSelect[light], 0, 3);
             visibility = shadowMask[index];
         }
@@ -899,6 +903,7 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
             }
             if (debugView == 31) extraIncident += pointColor * attenuation * visibility;
         }
+        if (debugView == 31 && expanded93 && light >= 7) extraIncident += pointColor * attenuation * visibility;
         const float lampAlpha = lampRoughness * lampRoughness;
         const PbrView lampView = PbrPrepareView(max(view.alphaSquared, lampAlpha * lampAlpha), view.NoV);
         PbrAccumulateDirect(lighting, material, lampView, N, meshNormal, normalAlignment, V, L,
@@ -1282,6 +1287,16 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     if (debugView == 14) return PbrSceneColor(max(0.0, indirectSpecular - staticSpecular));
     if (debugView == 15) return mipDebug;
     if (debugView == 19) return PbrSceneColor(max(0.0, skyDebug));
+    // Only lift dim reflected light. Never create energy in black texels,
+    // brighten emission or change the direct sun and point-light lobes.
+    const float daylight = float((state.y >> 16) & 255u) / 255.0;
+    [branch] if (daylight > 0.0) {
+        float3 reflected = max(0.0, indirectDiffuse + indirectSpecular);
+        float y = dot(reflected, float3(0.2126, 0.7152, 0.0722));
+        float gain = 1.0 + 0.31 * daylight * (1.0 - smoothstep(0.015, 0.20, y));
+        indirectDiffuse *= gain;
+        indirectSpecular *= gain;
+    }
     diffuse += indirectDiffuse;
     lighting.specular += indirectSpecular;
     const bool encode = (flags & EncodeSceneColor) != 0;

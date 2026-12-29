@@ -17,6 +17,7 @@ namespace NativePbr
 
     enum class MissingTexturePolicy { keepPrevious, useFallback };
 
+    void MaintainTextureCache(void (*report)(const char*));
     void InitializeTextureReload(std::uintptr_t gameBase);
 
     // An empty result leaves the game's resource in use.

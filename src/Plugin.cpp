@@ -613,7 +613,8 @@ namespace
             return false;
         }
         NativePbr::InitializeTextureReload(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
-        NativePbr::InitializeNifMaterialReload();
+        NativePbr::InitializeNifMaterialReload(NativePbr::MaintainTextureCache,
+            GetEnvironmentVariableW(L"NATIVEPBR_CACHE_STATS",nullptr,0) ? Log : nullptr);
         NativePbr::ConfigureDynamicProbe(Log, PatchPointer);
         materialHooksReady.store(true);
         NativePbr::SetEnbStartupMode(enb, defer);
@@ -800,7 +801,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SkseInterface* skse
     if (!skse || !info) {
         return false;
     }
-    *info = { 1, "NativePBR", 92 };
+    *info = { 1, "NativePBR", 93 };
     return !skse->isEditor && skse->runtimeVersion == supportedRuntime;
 }
 
@@ -810,7 +811,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SkseInterface* skse)
         return false;
     }
     InitializeLog();
-    Log("NativePBR 0.92-dev ENB lighting: SKSE plugin loaded.\n");
+    Log("NativePBR 0.93-dev ENB lighting: SKSE plugin loaded.\n");
     NativePbr::InitializeLightingSettings();
     if (skse->skseVersion && skse->queryInterface && skse->getPluginHandle) {
         const auto* messaging = static_cast<const SkseMessagingInterface*>(

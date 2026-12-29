@@ -15,6 +15,8 @@
 #include <span>
 #include <set>
 #include <map>
+#include <deque>
+#include <cstdio>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -81,7 +83,21 @@ namespace NativePbr
         };
 
         std::mutex discoveryLock;
-        std::set<std::wstring> discovered;
+        // Keep negative discoveries out of the permanent live-edit set.
+        constexpr std::size_t negativeLimit = 2048;
+        constexpr std::size_t idleWatchTarget = 512;
+        constexpr ULONGLONG idleWatchMs = 300000;
+        std::map<std::wstring, ULONGLONG, std::less<>> discovered;
+        std::deque<std::wstring> negative;
+        void RememberNegative(std::wstring path)
+        {
+            std::lock_guard guard(discoveryLock);
+            negative.push_back(std::move(path));
+            if (negative.size() > negativeLimit) {
+                discovered.erase(negative.front());
+                negative.pop_front();
+            }
+        }
         std::vector<std::wstring> pendingFiles;
 
         struct FileStamp
@@ -437,6 +453,28 @@ namespace NativePbr
         struct WatchState
         {
             std::vector<WatchedNif> models;
+            size_t pinned{};
+            void (*maintenance)(CacheLog){};
+            CacheLog report{};
+            // Explicit watches, edits and pending writes are never evicted.
+            size_t Trim(ULONGLONG now)
+            {
+                if (models.size() <= pinned + idleWatchTarget || published.load(std::memory_order_acquire)) return 0;
+                size_t removed = 0;
+                auto first = models.begin() + pinned;
+                models.erase(std::remove_if(first, models.end(), [&](const WatchedNif& model) {
+                    if (models.size() - removed <= pinned + idleWatchTarget || model.pending ||
+                        std::any_of(model.shapes.begin(), model.shapes.end(), [](const Shape& s){return !s.originals.empty();}))
+                        return false;
+                    std::lock_guard guard(discoveryLock);
+                    const auto it = discovered.find(model.path);
+                    if (it == discovered.end() || now < it->second || now-it->second < idleWatchMs) return false;
+                    discovered.erase(it);
+                    ++removed;
+                    return true;
+                }),models.end());
+                return removed;
+            }
         };
 
         void Publish(const WatchState& state)
@@ -483,6 +521,8 @@ namespace NativePbr
             };
             std::map<std::wstring, DirectoryWatch> directories;
             bool changed = false;
+            ULONGLONG nextTrim{}, nextReport{};
+            size_t retired{};
             for (;;) {
                 Sleep(pollIntervalMs);
                 try {
@@ -508,6 +548,8 @@ namespace NativePbr
                             changed = changed || published.load(std::memory_order_acquire) != nullptr;
                             watches->models.push_back(std::move(model));
                             entry->second.retained = true;
+                        } else {
+                            RememberNegative(std::move(model.path));
                         }
                     }
                     // Share a provisional notification across all files in this batch.
@@ -530,6 +572,27 @@ namespace NativePbr
                     for (auto& model : watches->models)
                         if (model.pending || model.directorySignal == INVALID_HANDLE_VALUE || dirty.contains(model.directorySignal))
                             changed = Refresh(model, false) || changed;
+                    const auto now = GetTickCount64();
+                    if (now >= nextTrim) {
+                        nextTrim = now + 10000;
+                        const auto count = watches->Trim(now);
+                        if (count) {
+                            retired += count;
+                            std::set<HANDLE> used;
+                            for (const auto& model : watches->models)
+                                if (model.directorySignal != INVALID_HANDLE_VALUE) used.insert(model.directorySignal);
+                            std::erase_if(directories, [&](const auto& item){return !used.contains(item.second.signal);});
+                        }
+                        auto log = now >= nextReport ? watches->report : nullptr;
+                        if (log) {
+                            nextReport = now + 60000;
+                            char line[192]{};
+                            std::snprintf(line,sizeof(line),"Cache93 NIF ms=%llu models=%zu directories=%zu negative=%zu retired=%zu\n",
+                                now,watches->models.size(),directories.size(),negative.size(),retired);
+                            log(line);
+                        }
+                        if (watches->maintenance) watches->maintenance(log);
+                    }
                     if (changed) {
                         Publish(*watches);
                         changed = false;
@@ -725,16 +788,23 @@ namespace NativePbr
             const DWORD length = GetFinalPathNameByHandleW(file, local, ARRAYSIZE(local), FILE_NAME_NORMALIZED);
             if (!length || length >= ARRAYSIZE(local)) return;
             std::lock_guard guard(discoveryLock);
-            if (discovered.emplace(local, length).second) pendingFiles.emplace_back(local, length);
+            const auto now = GetTickCount64();
+            const auto found = discovered.find(std::wstring_view(local,length));
+            if (found != discovered.end()) { found->second = now; return; }
+            pendingFiles.emplace_back(local,length);
+            discovered.emplace(pendingFiles.back(),now);
         } catch (const std::bad_alloc&) {}
     }
 
-    void InitializeNifMaterialReload()
+    void InitializeNifMaterialReload(void (*maintenance)(CacheLog), CacheLog report)
     {
         try {
-            std::call_once(initialized, [] {
+            std::call_once(initialized, [maintenance, report] {
                 auto state = std::make_unique<WatchState>();
                 state->models = WatchList();
+                state->pinned = state->models.size();
+                state->maintenance = maintenance;
+                state->report = report;
                 for (auto& model : state->models) Refresh(model, true);
 
                 // The worker runs until process exit, including for automatically discovered models.

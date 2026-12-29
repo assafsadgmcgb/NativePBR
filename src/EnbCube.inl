@@ -30,12 +30,18 @@ static uintptr_t FindEnbCubeModule()
     return ok ? base : 0;
 }
 
+static uintptr_t VerifiedEnbBase93()
+{
+    static const auto verified = FindEnbCubeModule();
+    return verified;
+}
+
 // All offsets in this file belong to the exact hash checked above.
 // The alternate t4 binding can be a 512px source cube. We want the
 // processed HDR output after ENB has written its mip chain (+DE7D4).
 static uintptr_t EnbModuleForContext(ID3D11DeviceContext* context)
 {
-    static const auto base = FindEnbCubeModule();
+    static const auto base = VerifiedEnbBase93();
     return base && reinterpret_cast<uintptr_t>((*reinterpret_cast<void***>(context))[8]) == base + 0x5c5d0 ? base : 0;
 }
 
