@@ -16,9 +16,7 @@ UINT ImageBytes(uintptr_t base){
 UINT Frame() { // Address Library 524998, BSGraphics::State::frameCount
     return *reinterpret_cast<const UINT*>(gameBase+0x302c8dc);
 }
-#include "Timer99.inl"
 struct State {
-    SnapshotTimer99 timer;
     ComPtr<ID3D11DeviceContext> work;
     ComPtr<ID3D11ComputeShader> shader;
     ShaderView color,geometry,sceneColor;
@@ -110,31 +108,7 @@ struct State {
         ComPtr<ID3D11CommandList> list;
         if(FAILED(work->FinishCommandList(FALSE,&list)))return false;
 
-        // QA only. A synchronous read is never used for regular rendering.
-        static const bool metrics=GetEnvironmentVariableW(L"NATIVEPBR_QA_HYBRID99",nullptr,0)!=0;
-        if(metrics)timer.Start(device.Get(),c,Frame());
         c->ExecuteCommandList(list.Get(),TRUE);
-        if(metrics)timer.Stop(c);
-        static thread_local unsigned sampled{};
-        if(metrics && (sampled++%180)==0 && logMessage){
-            ComPtr<ID3D11Resource> image;color->GetResource(&image);
-            D3D11_TEXTURE2D_DESC read{w,h,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
-            ComPtr<ID3D11Texture2D> staging;
-            if(SUCCEEDED(device->CreateTexture2D(&read,nullptr,&staging))){
-                c->CopyResource(staging.Get(),image.Get());
-                D3D11_MAPPED_SUBRESOURCE m{};
-                if(SUCCEEDED(c->Map(staging.Get(),0,D3D11_MAP_READ,0,&m))){
-                    unsigned nonzero=0;
-                    for(UINT y=0;y<h;y++){
-                        auto row=reinterpret_cast<const unsigned short*>(static_cast<const char*>(m.pData)+y*m.RowPitch);
-                        for(UINT x=0;x<w;x++)nonzero+=row[4*x+3]!=0;
-                    }
-                    c->Unmap(staging.Get(),0);
-                    char info[180];sprintf_s(info,"NativePBR History99 nonzero-alpha frame=%u %u/%u\n",Frame(),nonzero,w*h);
-                    logMessage(info);
-                }
-            }
-        }
         return true;
     }
 };
@@ -152,29 +126,18 @@ bool Known(uintptr_t site){
 }
 // Wrappers such as the upscaler can sit between ENB and Direct3D.
 uintptr_t PassSite(uintptr_t site){
-    static const bool profiling=GetEnvironmentVariableW(L"NATIVEPBR_QA_HYBRID99",nullptr,0)!=0;
-    static thread_local UINT direct{},walk{},hits{},last{};
-    if(profiling && Frame()-last>=120){
-        if(last && logMessage){
-            char line[180];sprintf_s(line,"NativePBR History99 CPU window frames=%u direct=%u walks=%u matches=%u\n",Frame()-last,direct,walk,hits);
-            logMessage(line);
-        }
-        direct=walk=hits=0;last=Frame();
-    }
-    if(Known(site)){if(profiling)++direct;return site;}
+    if(Known(site))return site;
     // Direct game and ENB callers are not third-party D3D wrappers.
     // Keep stack resolution for injected DLLs and executable trampolines.
     if(site<enbBytes || site+module-gameBase<gameBytes)return 0;
-    if(profiling)++walk;
     void* stack[16]{};
     const auto n=CaptureStackBackTrace(1,16,stack,nullptr);
     for(unsigned i=0;i<n;i++){
         const auto offset=reinterpret_cast<uintptr_t>(stack[i])-module;
-        if(Known(offset)){if(profiling)++hits;return offset;}
+        if(Known(offset))return offset;
     }
     return 0;
 }
-#include "QAFrameMask99.inl"
 void STDMETHODCALLTYPE OnDraw(ID3D11DeviceContext* c,UINT n,UINT start){
     auto site=reinterpret_cast<uintptr_t>(_ReturnAddress())-module;
     originalDraw.load()(c,n,start);
@@ -187,19 +150,6 @@ void STDMETHODCALLTYPE OnDraw(ID3D11DeviceContext* c,UINT n,UINT start){
     if(site==0xd205a){s.ao=true;s.aoFrame=Frame();}
     if(site==0xcf2b9){s.tint=true;s.skyTintFrame=Frame();}
     if(site==0xd3d5a){s.sky=true;s.skyFrame=Frame();}
-    if(site==0xd3d5a || site==0xd071a){
-        CaptureMask99(c,site==0xd3d5a);
-        static thread_local unsigned maskFlags{};
-        const unsigned bit=site==0xd3d5a?1:2;
-        if(!(maskFlags&bit)){
-            ComPtr<ID3D11BlendState> bs;float f[4];UINT sm;
-            c->OMGetBlendState(&bs,f,&sm);
-            D3D11_BLEND_DESC desc{};if(bs)bs->GetDesc(&desc);
-            const auto rt=desc.RenderTarget[0];
-            Trace(bit==1?"SkyMask":"LongMask",bs?rt.RenderTargetWriteMask:15,rt.BlendEnable);
-            maskFlags|=bit;
-        }
-    }
 }
 void STDMETHODCALLTYPE OnIndexed(ID3D11DeviceContext* c,UINT n,UINT start,INT vertex){
     auto site=reinterpret_cast<uintptr_t>(_ReturnAddress())-module;
@@ -245,7 +195,7 @@ void Bind(ID3D11DeviceContext* c,uintptr_t base,ShaderViews& views,LightingValue
             }
         }
         // The renderer can cache entry points before material setup. Observe
-        // the same runtime calls through the local MinHook used by the QA probe.
+        // Use the existing local MinHook dispatch.
         if(MH_Initialize()!=MH_OK)return;
         void* d=nullptr;void* indexed=nullptr;
         auto hrD=MH_CreateHook(table[13],reinterpret_cast<void*>(OnDraw),&d);
@@ -294,13 +244,6 @@ void Bind(ID3D11DeviceContext* c,uintptr_t base,ShaderViews& views,LightingValue
     const unsigned reject=fieldTransition.Reject(time,generation,cut);
     const unsigned word=unsigned(light[107]);
     light[107]=float((word&0x1ffffu)|(std::max(reject,(word>>17)&127u)<<17));
-    static const bool telemetry=GetEnvironmentVariableW(L"NATIVEPBR_QA_HYBRID99",nullptr,0)!=0;
-    if(telemetry && logMessage && (cut || (frame!=lastFrame && (lastStatus!=status || frame-lastFrame>=120)))){
-        char line[300];sprintf_s(line,"NativePBR E frame=%u gen=%u cut=%u age=%03x written=%u/%u/%u fields=%x trust=%u size=%ux%u formats=31/28/26\n",
-            frame,generation,unsigned(cut),status,s.aoFrame,s.skyFrame,s.skyTintFrame,(unsigned(light[107])>>14)&7u,
-            127u-(unsigned(light[107])>>17),s.width,s.height);
-        logMessage(line);lastFrame=frame;lastStatus=status;
-    }
     if(views[enbSkyIndex] && s.sky && s.skyFrame!=frame){
         views[enbSkyIndex].Reset();
         light[107]=float(unsigned(light[107])&~32768u);
@@ -309,11 +252,6 @@ void Bind(ID3D11DeviceContext* c,uintptr_t base,ShaderViews& views,LightingValue
     unsigned key=(light[108]>0?1u:0u)|(s.tint&&s.skyTintFrame==frame?2u:0u);
     if(!(reported&(1u<<key))){Trace("AOcurrent/IBLcurrent",key&1,key>>1);reported|=1u<<key;}
     const auto on=[base](UINT offset){return *reinterpret_cast<const unsigned*>(base+offset)==1;};
-    static const bool qa=GetEnvironmentVariableW(L"NATIVEPBR_QA_HYBRID99",nullptr,0)!=0;
-    if(qa){
-        wchar_t mode[4]{};
-        if(GetEnvironmentVariableW(L"NATIVEPBR_QA_SHOW99",mode,4)==1)light[110]=float(mode[0]-L'0');
-    }
     if(!enabled || !on(0x2319d0) || !on(0x63bea0) || !on(0x63b5c4)){s.valid=s.needed=false;return;}
     static thread_local EnbTransition90 history;
     const UINT scene=UINT(on(0x63b45c)) | (UINT(on(0x63b394))<<1);
@@ -323,7 +261,6 @@ void Bind(ID3D11DeviceContext* c,uintptr_t base,ShaderViews& views,LightingValue
     const bool stale=!s.valid || frame-s.frame!=1 || now-s.last>250;
     light[109]=0;
     light[111]=1.f-float(history.Reject(time,scene|(generation<<2),stale||replaced||on(0x427cb0)))/127.f;
-    if(telemetry && replaced)Trace("depth epoch",s.resourceEpoch,generation);
     D3D11_VIEWPORT vp{};UINT count=1;c->RSGetViewports(&count,&vp);
     s.Request(frame,count,vp);
     static thread_local bool stateLogged{};
@@ -337,8 +274,6 @@ void Bind(ID3D11DeviceContext* c,uintptr_t base,ShaderViews& views,LightingValue
 
     static thread_local bool shown{};
     if(!shown){Trace("bound",s.width,s.height);shown=true;}
-    static thread_local bool debugReported{};
-    if(qa && light[110]>0 && !debugReported){Trace("debug trust",unsigned(light[111]*127),frame-s.frame);debugReported=true;}
 }
 }
 

@@ -486,11 +486,6 @@ namespace
                     return result;
                 }
             }
-            if (!known && NativePbr::MaterialTraceEnabled()) {
-                const HRESULT result = create(device, bytes, length, linkage, output);
-                if (SUCCEEDED(result) && *output) NativePbr::TagOriginalShaderId(*output, id.data());
-                return result;
-            }
         }
         return create(device, bytes, length, linkage, output);
     }

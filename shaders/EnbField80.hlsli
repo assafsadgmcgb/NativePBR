@@ -18,7 +18,7 @@ EnbField80 ReadEnb80(uint features, float2 pixel, float2 motion, float ao, float
 {
     EnbField80 f = (EnbField80)0;
     f.iblTint = 1.0;
-    float sceneTrust = 1.0 - float((features >> 17) & 127u)/127.0;
+    float sceneTrust = float(127u - ((features >> 17) & 127u))/127.0;
     [branch] if ((features & 16384u) != 0 && all(isfinite(motion))) {
         uint w,h;
         EnbAmbient80.GetDimensions(w,h);

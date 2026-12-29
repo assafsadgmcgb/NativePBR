@@ -22,7 +22,6 @@ namespace NativePbr
         MaskLayout layout, bool decodeBaseSrgb = false, ID3D11ShaderResourceView* irradiance = nullptr);
     void RestoreNamedMask();
     void TagReplacementShader(ID3D11PixelShader* shader);
-    bool MaterialTraceEnabled();
     void TagOriginalShaderId(ID3D11PixelShader* shader, const unsigned char* id);
     bool HasLampLightContract(ID3D11PixelShader* shader, std::uint32_t technique, bool* screenOnly=nullptr);
     bool OriginalShaderIdMatches(ID3D11PixelShader* shader, const unsigned char* id);

@@ -10,7 +10,6 @@
 #include "EnbTransition90.h"
 #include "Temporal99.h"
 #include "LampAuto90.h"
-#include "RouteTrace60.h"
 #include "BrdfLutData.h"
 #include "DiffuseIrradiance.h"
 #include "DynamicProbe.h"
@@ -114,8 +113,6 @@ namespace NativePbr
         std::atomic_bool reportedMro;
         std::atomic_bool reportedRmaos;
         std::atomic_bool reportedViewFailure;
-        char traceMaterial[512]{};
-        bool traceLightBindings{};
 
         using ShaderView = ComPtr<ID3D11ShaderResourceView>;
         using ShaderViews = std::array<ShaderView, textureSlots.size() + 1>;
@@ -522,16 +519,6 @@ namespace NativePbr
                     };
                     if ((!immediate || !create(true)) && !create(false)) return false;
                 }
-                if (traceMaterial[0] && logMessage) {
-                    static thread_local unsigned misses{}, writes{};
-                    writes += updated;
-                    ++misses;
-                    if ((misses & (misses-1)) == 0) {
-                        char message[128]{};
-                        std::snprintf(message,sizeof(message),"Config91 misses=%u reused=%u created=%u\n",misses,writes,misses-writes);
-                        logMessage(message);
-                    }
-                }
                 binding.nextConfiguration = (binding.nextConfiguration + 1) % binding.configurations.size();
             }
             binding.lastConfiguration = configuration;
@@ -656,109 +643,26 @@ namespace NativePbr
 
         // Diagnostic only: inspect the API-visible draw bindings, never read provider memory or bind anything.
         // A non-null slot is not evidence of a compatible payload, of ownership, or of an extra light.
-        void TraceExternalLightingBindings(const void* material, std::string_view mask, ID3D11DeviceContext* context,
-            bool named, bool recordMatches, bool replacement)
-        {
-            if (!traceLightBindings || !traceMaterial[0] || mask.find(traceMaterial) == std::string_view::npos) return;
-            static thread_local std::array<std::array<std::size_t, 4>, 64> seen{};
-            static thread_local std::size_t used{};
-            if (used == seen.size()) return;
-            const auto identity = std::hash<std::string_view>{}(mask);
-            const auto materialId = reinterpret_cast<std::size_t>(material);
-            using Key = std::array<std::size_t,3>;
-            static thread_local Trace60::Throttle<Key,64> throttle;
-            const std::size_t decision = (named ? 4u : 0u) | (recordMatches ? 2u : 0u) | (replacement ? 1u : 0u);
-            if (!throttle.Allow({identity, materialId, decision}, GetTickCount64(), 250)) return;
-            ComPtr<ID3D11Buffer> cb2, cb13;
-            context->PSGetConstantBuffers(2, 1, cb2.GetAddressOf());
-            context->PSGetConstantBuffers(13, 1, cb13.GetAddressOf());
-            const auto size = [](ID3D11Buffer* buffer) {
-                D3D11_BUFFER_DESC desc{};
-                if (buffer) buffer->GetDesc(&desc);
-                return desc.ByteWidth;
-            };
-            std::array<ID3D11ShaderResourceView*, 4> borrowed{};
-            context->PSGetShaderResources(33, static_cast<UINT>(borrowed.size()), borrowed.data());
-            std::array<unsigned, 4> dims{};
-            for (std::size_t i = 0; i < borrowed.size(); ++i) {
-                ComPtr<ID3D11ShaderResourceView> view;
-                view.Attach(borrowed[i]); // releases the reference returned by PSGetShaderResources
-                D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
-                if (view) view->GetDesc(&desc);
-                dims[i] = static_cast<unsigned>(desc.ViewDimension);
-            }
-            const auto bytes2 = size(cb2.Get()), bytes13 = size(cb13.Get());
-            const auto shape = (static_cast<std::size_t>(dims[0]) << 24) | (static_cast<std::size_t>(dims[1]) << 16) |
-                (static_cast<std::size_t>(dims[2]) << 8) | static_cast<std::size_t>(dims[3]);
-            const std::array<std::size_t, 4> key{identity, materialId,
-                (static_cast<std::size_t>(bytes2) << 32) | bytes13,
-                (shape << 3) | (named ? 4u : 0u) | (recordMatches ? 2u : 0u) | (replacement ? 1u : 0u)};
-            if (std::find(seen.begin(), seen.begin() + used, key) != seen.begin() + used) return;
-            seen[used++] = key;
-            char text[1152]{};
-            std::snprintf(text, sizeof(text),
-                "LightBridge55: mask=%.*s named=%u record=%u replacement=%u b2-bytes=%u b13-bytes=%u t33-36-dim=%u,%u,%u,%u\n",
-                static_cast<int>(std::min<std::size_t>(mask.size(), 840)), mask.data(),
-                named ? 1u : 0u, recordMatches ? 1u : 0u, replacement ? 1u : 0u,
-                bytes2, bytes13, dims[0], dims[1], dims[2], dims[3]);
-            logMessage(text);
-        }
-
-        void TraceMaterial(const char* name, ID3D11PixelShader* shader, bool replacement)
-        {
-            if (!traceMaterial[0] || std::string_view(name).find(traceMaterial) == std::string_view::npos) return;
-            unsigned char id[16]{};
-            UINT size = sizeof(id);
-            const bool hasId = shader && SUCCEEDED(shader->GetPrivateData(shaderIdTag, &size, id)) && size == sizeof(id);
-            std::string identifier = "(unknown)";
-            if (hasId) {
-                constexpr char hex[] = "0123456789abcdef";
-                identifier.clear();
-                for (const unsigned char byte : id) {
-                    identifier += hex[byte >> 4];
-                    identifier += hex[byte & 15];
-                }
-            }
-            thread_local std::unordered_set<std::string> reported;
-            if (!reported.insert(std::string(name) + "|" + identifier + (replacement ? "|1" : "|0")).second) return;
-            char message[720]{};
-            std::snprintf(message, sizeof(message), "NativePBR trace: mask=%s shader=%s replacement=%s\n",
-                name, identifier.c_str(), replacement ? "yes" : "no");
-            logMessage(message);
-        }
-
-        void TraceMaterialState(const void* material, std::string_view mask, const MaterialState& state,
-            const ShaderViews& views)
-        {
-            if (!traceMaterial[0] || mask.find(traceMaterial) == std::string_view::npos) return;
-            struct DrawState
-            {
-                MaterialState parameters;
-                std::array<ID3D11ShaderResourceView*, 4> textures;
-                bool operator==(const DrawState&) const = default;
-            };
-            const DrawState current{state, {views[0].Get(), views[1].Get(), views[2].Get(), views[3].Get()}};
-            thread_local std::unordered_map<const void*, DrawState> tracedStates;
-            auto [entry, first] = tracedStates.try_emplace(material, current);
-            if (!first && entry->second == current) return;
-            entry->second = current;
-            char message[720]{};
-            std::snprintf(message, sizeof(message),
-                "NativePBR draw: mask=%.*s pbr=%s scale=%.4g live=%02x views=%p,%p,%p,%p\n",
-                static_cast<int>(mask.size()), mask.data(), state[1] ? "yes" : "no",
-                static_cast<double>(std::bit_cast<float>(state[3])),
-                state[2] & ~(decodeBase | decodeEnvironment | encodeSceneColor | useSceneEnvironment),
-                static_cast<void*>(current.textures[0]), static_cast<void*>(current.textures[1]),
-                static_cast<void*>(current.textures[2]), static_cast<void*>(current.textures[3]));
-            logMessage(message);
-        }
-
-        #include "DrawTrace64.inl"
+        using IndexedDraw = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+        PatchFunction patchDrawSlot{};
         #include "History99.inl"
+
+        // Use the first lighting timestamp of this frame for both ENB field paths.
+        // Do not change reset conditions or the real-time expiry of SSR snapshots.
+        static ULONGLONG FieldTime97()
+        {
+            static thread_local UINT sampledFrame{};
+            static thread_local ULONGLONG sampledTime{};
+            const UINT frame = History99::Frame();
+            if (!sampledTime || sampledFrame != frame) {
+                sampledFrame = frame;
+                sampledTime = GetTickCount64();
+            }
+            return sampledTime;
+        }
 
         void SetupMaterial(void* shader, const void* material)
         {
-            traceThisMaterial = false;
             RestoreNamedMask();
             originalSetup(shader, material);
             if (!material) return;
@@ -841,7 +745,6 @@ namespace NativePbr
                 return;
             }
             const auto technique = record ? Field<std::uint32_t>(record, 0) : 0;
-            ArmDrawTrace(context, resolveNifMask ? nifMask : paths[3], technique, activeShader, previousShader.Get());
             const bool namedCandidate = layout != MaskLayout::none ||
                 (edited && edited->environmentMap && MaskLayoutFromPath(edited->paths[3]) != MaskLayout::none);
             const bool nativeApproval = matchesBinding && (ours || (namedCandidate && CanReplaceTechnique(technique, activeShader)));
@@ -849,10 +752,6 @@ namespace NativePbr
                 ((matchesBinding && CanRouteLamplighterMaterial(technique, activeShader)) ||
                  CanRouteLampOverlay(technique, activeShader, previousShader.Get()));
             const bool replacement = nativeApproval || lamplighterRoute;
-            if (MaterialTraceEnabled() && !paths[3].empty()) {
-                TraceMaterial(paths[3].data(), previousShader.Get(), replacement);
-                TraceExternalLightingBindings(material, paths[3], context, namedCandidate, matchesBinding, replacement);
-            }
 
             constexpr std::array<std::uint32_t, 4> textureFlags{liveDiffuse, liveNormal, liveEnvironment, liveMask};
             ShaderViews views{};
@@ -894,10 +793,6 @@ namespace NativePbr
                     !namedCandidate ? "遮罩未使用 NativePBR 命名" :
                     !HasReplacementTechnique(technique) ? "当前 Lighting 技法无已验证的替换着色器" :
                     "原始着色器 ID 与已验证变体不匹配");
-                if (flags) {
-                    TraceMaterialState(material, paths[3].empty() ? paths[0] : paths[3],
-                        {layoutMagic, 0, flags, std::bit_cast<std::uint32_t>(originalScale)}, views);
-                }
                 return;
             }
             float scale = originalScale;
@@ -978,7 +873,7 @@ namespace NativePbr
                                     return *reinterpret_cast<const unsigned*>(enbBase+offset)==1;
                                 };
                                 const unsigned scene=unsigned(flag(0x63b45c)) | (unsigned(flag(0x63b394))<<1);
-                                const auto reject=transition.Reject(GetTickCount64(),scene | (views[ambientIndex] ? 4u : 0u) | (views[iblIndex] ? 8u : 0u),flag(0x427cb0));
+                                const auto reject=transition.Reject(FieldTime97(),scene | (views[ambientIndex] ? 4u : 0u) | (views[iblIndex] ? 8u : 0u),flag(0x427cb0));
                                 lighting[107]+=float(reject<<17);
                             }
                             // ENB generates regular mips. Soften fine details compared to GGX-prefiltered assets.
@@ -997,23 +892,15 @@ namespace NativePbr
                             originalViews[0]->GetDevice(&owner);
                             if(owner)owner->GetImmediateContext(&raw);
                         }
-                        static bool traced=false;
-                        if(!traced){
-                            History99::Trace("bridge/context",enbActive,EnbModuleForContext(context)!=0);
-                            History99::Trace("raw/filter",raw!=nullptr,maps.enbFilter);
-                            traced=true;
-                        }
                         if (!enbActive && raw && maps.enbIndirect) {
                             const auto fields=Fields80(raw.Get(),verified,views,maps.enbAmbient,maps.enbSky,maps.enbIbl);
                             if(fields){
                                 static thread_local EnbTransition90 transition;
                                 const auto on=[verified](unsigned off){return *reinterpret_cast<const unsigned*>(verified+off)==1;};
                                 const auto scene=unsigned(on(0x63b45c)) | (unsigned(on(0x63b394))<<1) | fields;
-                                const unsigned reject=transition.Reject(GetTickCount64(),scene,on(0x427cb0));
+                                const unsigned reject=transition.Reject(FieldTime97(),scene,on(0x427cb0));
                                 lighting[105]=EnbIndirectWeight(verified);
                                 lighting[107]=float(fields | Features75(verified,true,false,false,false) | (reject<<17));
-                                static thread_local bool seenFields{};
-                                if(!seenFields){History99::Trace("fields",fields,0);seenFields=true;}
                             }
                         }
                         History99::Bind(raw.Get(),verified,views,lighting,maps.enbFilter);
@@ -1175,15 +1062,6 @@ namespace NativePbr
                         }
                     }
                     if (!views[probeDistanceIndex]) lighting[60] = 0.f;
-                    static const bool qa99=GetEnvironmentVariableW(L"NATIVEPBR_QA_HYBRID99",nullptr,0)!=0;
-                    if(qa99){
-                        const unsigned route=(enbActive?1u:0u)|(views[dynamicProbeIndex]?2u:0u)|(pbr.roomBound?4u:0u)|(views[ggxIndex]?8u:0u);
-                        static thread_local unsigned observedRoutes{};
-                        if(!(observedRoutes&(1u<<route))){
-                            observedRoutes|=1u<<route;
-                            History99::Trace("cubeNativeRoomGGX",route,pbr.roomBound);
-                        }
-                    }
                     if (probeScale <= 0.f || lighting[1] <= 0.f)
                         reflectionStatus = "静态与动态镜面反射倍率已关闭";
                     else if ((flags & dynamicProbe) != 0 && wantsProbeSpecular)
@@ -1256,18 +1134,6 @@ namespace NativePbr
                 if (!std::exchange(reportedMeshLights,true) && logMessage)
                     logMessage("NativePBR Mesh93: verified 1.6.0 and 1696-byte b2; count validated in PS.\n");
             }
-            if (traceThisMaterial) {
-                traceLampLights = lampLights;
-                traceScreen90=screenOnly;
-                traceHistory90=(static_cast<unsigned>(lighting[107])>>17)&127u;
-                static thread_local unsigned contractSamples{};
-                if (contractSamples++ < 4) {
-                    char line[180]{};
-                    std::snprintf(line,sizeof(line),"Lamp64 setup: tech=%08x route=%d contract=%d bufferReady=%d\n",
-                        technique,lamplighterRoute,HasLampLightContract(previousShader.Get(),technique),lampLights);
-                    logMessage(line);
-                }
-            }
             const MaterialState state{layoutMagic, static_cast<std::uint32_t>(layout) | (layout != MaskLayout::none ? sceneBits : 0u) | (lampLights ? (screenOnly ? 768u : 256u) : 0u),
                 flags, std::bit_cast<std::uint32_t>(scale)};
             // Drop optional fields before retrying the 0.75 and 0.69 paths.
@@ -1294,27 +1160,6 @@ namespace NativePbr
                     record ? Field<std::uint32_t>(record, 0) : 0, variant, originalScale, weight, reflectionStatus,
                     emissionStatus, layout != MaskLayout::none ? &pbr : nullptr);
             }
-            if (traceMaterial[0] && paths[3].find(traceMaterial) != std::string_view::npos) {
-                static thread_local LightingValues lastLighting{};
-                if (lastLighting != lighting) {
-                    lastLighting = lighting;
-                    char trace[512]{};
-                    std::snprintf(trace, sizeof(trace), "NativePBR tuning: ev=%.3f env=%.3f fill=%.3f bounce=%.3f rough=%.3f wet=%.3f flow=%.3f fuzz=%.3f glint=%.3f coat=%.3f coatRough=%.3f scatter=%.3f indirect=%.3f drops=%.3f puddles=%.3f shelter=%.3f probeEV=%.3f height=%d fuzzMap=%d coatColor=%d coatNormal=%d variant=%s probeBlend=%.3f\n",
-                        static_cast<double>(lighting[0]), static_cast<double>(lighting[1]), static_cast<double>(lighting[2]),
-                        static_cast<double>(lighting[3]), static_cast<double>(lighting[4]),
-                        static_cast<double>(lighting[10]), static_cast<double>(lighting[11]),
-                        static_cast<double>(lighting[12]), static_cast<double>(lighting[13]),
-                        static_cast<double>(lighting[18]), static_cast<double>(lighting[19]),
-                        static_cast<double>(lighting[26]), static_cast<double>(lighting[27]),
-                        static_cast<double>(lighting[28]), static_cast<double>(lighting[29]),
-                        static_cast<double>(lighting[30]), static_cast<double>(lighting[31]),
-                        (flags & heightMask) != 0, (flags & fuzzTexture) != 0,
-                        (flags & coatColorTexture) != 0, (flags & coatNormalTexture) != 0, usesBasic ? "basic" : "advanced",
-                        (flags & dynamicProbe) == 0 ? 0.0 :
-                            (flags & probeTransition) != 0 ? static_cast<double>(lighting[36]) : 1.0);
-                    logMessage(trace);
-                }
-            }
             if (drawShader) {
                 binding.previousShader = std::move(previousShader);
                 binding.installedShader = drawShader;
@@ -1334,12 +1179,7 @@ namespace NativePbr
                     static thread_local bool reportedToMenu{};
                     if (!std::exchange(reportedToMenu, true)) SetLamplighterRouteStatus(RouteStatus::bound);
                 }
-                if (lamplighterRoute && traceMaterial[0] && maskPath.find(traceMaterial) != std::string_view::npos) {
-                    static thread_local bool reportedRoute{};
-                    if (!std::exchange(reportedRoute, true)) logMessage("NativePBR Route57: named draw bound a PBR shader.\n");
-                }
             }
-            TraceMaterialState(material, paths[3].empty() ? paths[0] : paths[3], state, views);
             if (layout != MaskLayout::none) {
                 auto& reported = layout == MaskLayout::rmaos ? reportedRmaos :
                     layout == MaskLayout::orm ? reportedOrm : reportedMro;
@@ -1354,14 +1194,12 @@ namespace NativePbr
 
         void RestoreMaterial(void* shader, const void* material)
         {
-            traceThisMaterial = false;
             RestoreNamedMask();
             originalRestore(shader, material);
         }
 
         void RestoreTechnique(void* shader, std::uint32_t technique)
         {
-            traceThisMaterial = false;
             RestoreNamedMask();
             originalTechniqueRestore(shader, technique);
         }
@@ -1398,10 +1236,6 @@ namespace NativePbr
             binding.context->PSGetShader(&current, nullptr, nullptr);
             if (current.Get() == binding.installedShader) {
                 binding.context->PSSetShader(binding.previousShader.Get(), nullptr, 0);
-                if (binding.lamplighterRoute && traceMaterial[0]) {
-                    static thread_local bool reportedRestore{};
-                    if (!std::exchange(reportedRestore, true)) logMessage("NativePBR Route57: restored the prior Lamplighter shader.\n");
-                }
             }
             binding.installedShader = nullptr;
             binding.lamplighterRoute = false;
@@ -1438,10 +1272,6 @@ namespace NativePbr
         shader->SetPrivateData(shaderTag, sizeof(layoutMagic), &layoutMagic);
     }
 
-    bool MaterialTraceEnabled()
-    {
-        return traceMaterial[0] != '\0';
-    }
 
     void TagOriginalShaderId(ID3D11PixelShader* shader, const unsigned char* id)
     {
@@ -1459,10 +1289,6 @@ namespace NativePbr
     bool InstallMaterialHooks(LogFunction log, PatchFunction patch)
     {
         patchDrawSlot = patch;
-        const DWORD traceLength = GetEnvironmentVariableA("NATIVEPBR_TRACE_MATERIAL", traceMaterial, sizeof(traceMaterial));
-        char bridgeFlag[2]{};
-        traceLightBindings = GetEnvironmentVariableA("NATIVEPBR_LIGHT_BRIDGE_TRACE", bridgeFlag, sizeof(bridgeFlag)) == 1 && bridgeFlag[0] == '1';
-        if (traceLength >= sizeof(traceMaterial)) traceMaterial[0] = '\0';
         gameBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(gameBase);
         if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;

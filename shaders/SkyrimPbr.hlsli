@@ -791,9 +791,6 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     float w99=isfinite(previousClipW99) ? previousClipW99 : 0;
     float traceTrust99=timing99.y>0 ? timing99.w*saturate(SSRParams.w) : 0;
     const EnbField80 field80 = ReadEnb80(features,lampScreenPosition,timing99.x>0 ? float2(0,0) : pixelMotion,aoAmount,saturate(enbOptions.y));
-    if(timing99.z==6) return float3(material.occlusion,specularAO,field80.aoLoss);
-    if(timing99.z==7) return float3(field80.skyContrast*.5+.5,field80.rejectedHDR);
-    if(timing99.z==8) return float3(timing99.x,1.0-float((features>>17)&127u)/127.0,timing99.y*timing99.w);
     float3 removedFill99=0;
     if (debugView == 32) return float3(field80.aoLoss,field80.ilCoverage,field80.skyLoss);
     if (debugView == 33) return 0.5 * field80.iblTint;
@@ -1396,12 +1393,6 @@ float3 ShadeSkyrimPbr(float3 baseColor, float3 vertexColor, float3 orm, float3 N
     if (debugView == 7) return peak > finalCeiling ? float3(1.0, 0.0, 1.0) : 0.0;
     // Keep the existing engine fade. Reserve the largest layer share once.
     ssrCoverage99*=1-saturate(max(layers99.x,max(coatWeight*layers99.y,water.weight*layers99.z)));
-    if(timing99.z==9) return removedFill99/(.05+removedFill99);
-    if(timing99.z==5) return sources99;
-    if(timing99.z==3) return step(.0005,layers99);
-    if(timing99.z==4) return saturate(travel99*3);
-    if(timing99.z==2) return float3(field80.aoLoss,field80.ilCoverage,field80.skyLoss);
-    if(timing99.z==1) return float3(saturate(8*hits99.x),saturate(8*hits99.y),1-saturate(hits99.x+hits99.y));
     return finalOutput;
 }
 

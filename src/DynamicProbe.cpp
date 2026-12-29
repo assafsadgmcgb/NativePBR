@@ -151,9 +151,6 @@ namespace NativePbr
             bool reportedInput = false;
             bool reportedMismatch = false;
 
-            ComPtr<ID3D11Texture2D> probeReadback;
-            ComPtr<ID3D11Query> probeReadbackDone;
-            char readbackPhase[24]{};
         };
         Probe probe;
         std::mutex probeMutex;
@@ -213,7 +210,6 @@ namespace NativePbr
             probe.previousCapturePosition = {};
             probe.previousCaptureTime = 0;
             probe.previousTime = {};
-            probe.probeReadbackDone.Reset();
         }
 
         void ConsumeRequestedHistoryReset()
@@ -237,51 +233,6 @@ namespace NativePbr
             probe.previousCamera = current;
         }
 
-        void CheckProbeReadback()
-        {
-            if (!probe.probeReadbackDone || probe.immediate->GetData(probe.probeReadbackDone.Get(), nullptr, 0,
-                    D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
-            unsigned coverage = 0;
-            unsigned long long fingerprint = 14695981039346656037ull;
-            for (UINT face = 0; face < 6; ++face) {
-                D3D11_MAPPED_SUBRESOURCE data{};
-                if (FAILED(probe.immediate->Map(probe.probeReadback.Get(), face, D3D11_MAP_READ, 0, &data))) continue;
-                const auto* sample = static_cast<const std::uint16_t*>(data.pData);
-                coverage += sample[3] > 0x2400 ? 1 : 0;
-                for (UINT component = 0; component < 4; ++component)
-                    fingerprint = (fingerprint ^ sample[component]) * 1099511628211ull;
-                probe.immediate->Unmap(probe.probeReadback.Get(), face);
-            }
-            if (MaterialTraceEnabled()) {
-                char line[160]{};
-                std::snprintf(line, sizeof(line), "NativePBR dynamic probe: phase=%s coveredFaces=%u/6 mip5Hash=%016llx.\n",
-                    probe.readbackPhase, coverage, fingerprint);
-                probe.log(line);
-            }
-            probe.probeReadbackDone.Reset();
-        }
-
-        void QueueProbeReadback(const Cube& cube, ID3D11DeviceContext* work)
-        {
-            ComPtr<ID3D11Device> device;
-            work->GetDevice(&device);
-            if (!probe.probeReadback) {
-                D3D11_TEXTURE2D_DESC desc{};
-                desc.Width = desc.Height = desc.MipLevels = desc.SampleDesc.Count = 1;
-                desc.ArraySize = 6;
-                desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                desc.Usage = D3D11_USAGE_STAGING;
-                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                if (FAILED(device->CreateTexture2D(&desc, nullptr, &probe.probeReadback))) return;
-            }
-            const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
-            if (FAILED(device->CreateQuery(&query, &probe.probeReadbackDone))) return;
-            for (UINT face = 0; face < 6; ++face) {
-                work->CopySubresourceRegion(probe.probeReadback.Get(), face, 0, 0, 0, cube.texture.Get(),
-                    D3D11CalcSubresource(mipCount - 1, face, mipCount), nullptr);
-            }
-            work->End(probe.probeReadbackDone.Get());
-        }
 
         bool CreateReprojectionViews(ID3D11Device* device, Cube& cube)
         {
@@ -501,20 +452,7 @@ namespace NativePbr
                 work->Dispatch(groups, groups, 6);
             }
 
-            bool queued = false;
-            if (endMip == mipCount && MaterialTraceEnabled() && !probe.probeReadbackDone) {
-                char phase[sizeof(probe.readbackPhase)]{};
-                GetEnvironmentVariableA("ARENA_QA_LIGHT_PHASE", phase, sizeof(phase));
-                if (pending.reset || std::strcmp(phase, probe.readbackPhase) != 0) {
-                    ID3D11UnorderedAccessView* none = nullptr;
-                    work->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
-                    QueueProbeReadback(output, work);
-                    queued = bool(probe.probeReadbackDone);
-                    if (queued) std::memcpy(probe.readbackPhase, phase, sizeof(phase));
-                }
-            }
             if (!Submit()) {
-                if (queued) probe.probeReadbackDone.Reset();
                 pending = {};
                 return;
             }
@@ -571,11 +509,9 @@ namespace NativePbr
                 probe.previousTime = {};
                 if (probe.switchAmount == 0.f || (probe.updated && MaterialPreviewBypassed())) {
                     probe.updated = 0;
-                    probe.probeReadbackDone.Reset();
                 }
                 return;
             }
-            CheckProbeReadback();
             auto input = std::move(probe.input);
             const auto* player = CurrentPlayer();
             const auto* cell = player ? Field<const void*>(player, parentCellOffset) : nullptr;
@@ -749,22 +685,13 @@ namespace NativePbr
         ComPtr<ID3D11DepthStencilView> depthTarget;
         context->OMGetRenderTargets(1, &target, &depthTarget);
         const bool mainTarget = target.Get() == Field<ID3D11RenderTargetView*>(renderer, mainRtv);
-        const bool diagnostic = MaterialTraceEnabled() && !probe.reportedMismatch;
-        if ((!target || !mainTarget || !depthTarget) && !diagnostic) return;
+        if (!target || !mainTarget || !depthTarget) return;
         auto* color = Field<ID3D11ShaderResourceView*>(renderer, mainSrv);
         auto* depth = Field<ID3D11ShaderResourceView*>(renderer, mainDepthSrv);
         D3D11_TEXTURE2D_DESC colorDesc{}, depthDesc{};
         DXGI_FORMAT colorFormat{}, depthFormat{};
         const bool mainColor = TextureDescription(color, colorDesc, colorFormat);
         const bool mainDepth = TextureDescription(depth, depthDesc, depthFormat);
-        if (diagnostic) {
-            probe.reportedMismatch = true;
-            char line[160]{};
-            std::snprintf(line, sizeof(line), "NativePBR dynamic probe: observed mainRT=%d depthBound=%d mainColor=%u %ux%u mainDepth=%u %ux%u.\n",
-                mainTarget, bool(depthTarget),
-                colorFormat, colorDesc.Width, colorDesc.Height, depthFormat, depthDesc.Width, depthDesc.Height);
-            probe.log(line);
-        }
         if (!target || !mainTarget || !depthTarget ||
             !mainColor || !mainDepth ||
             (colorFormat != DXGI_FORMAT_R16G16B16A16_FLOAT && colorFormat != DXGI_FORMAT_R11G11B10_FLOAT) ||
